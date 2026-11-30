@@ -1,0 +1,10 @@
+# The MCP gateway's runtime, and nothing else. Bench core is stdlib-only and
+# never imports any of this: these packages live in the gateway's own venv
+# (manager/local/state/mcp/runtime/), built only by an explicit
+# "Install gateway runtime" (Settings → MCP services, or
+# `board.py --mcp-install`). requirements.lock is generated from this file:
+#   uv pip compile --generate-hashes --python-version 3.10 \
+#     manager/core/mcpgateway/requirements.in -o manager/core/mcpgateway/requirements.lock
+mcp==2.3.0
+keyring==25.7.0
+cryptography==50.0.2

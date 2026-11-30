@@ -58,6 +58,19 @@ if [ -n "${AGENT_MODEL:-}" ]; then
   MODEL_ARGS=(--model "$AGENT_MODEL")
 fi
 
+# MCP: only what bench hands the run, never the operator's own servers
+# (hook_settings.mcp_flags, which describe.py reads too). Fail closed: a
+# launch that could not build these flags does not start without them.
+MCP_FLAGS="$(python3 "$HERE/hook_settings.py" --mcp-flags)"
+MCP_ARGS=()
+while IFS= read -r flag; do
+  if [ -n "$flag" ]; then MCP_ARGS+=("$flag"); fi
+done <<< "$MCP_FLAGS"
+if [ "${#MCP_ARGS[@]}" -eq 0 ]; then
+  echo "claude adapter: no MCP flags were generated — refusing rather than launching with the operator's own MCP servers" >&2
+  exit 65
+fi
+
 if [ "$MODE" = "review" ]; then
   # "Cannot edit files" has to be spelled in the vendor's own tool names,
   # and that roster moves under us: a deny rule naming a tool the
@@ -69,6 +82,7 @@ if [ "$MODE" = "review" ]; then
   # asserts the flag list whole so any edit surfaces in review.
   exec "$BIN" -p "$AGENT_PROMPT" --settings "$SETTINGS" \
     ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} \
+    "${MCP_ARGS[@]}" \
     --permission-mode default \
     --disallowedTools Edit Write NotebookEdit
 elif [ "$MODE" = "refine" ] || [ "$MODE" = "reason" ]; then
@@ -79,6 +93,7 @@ elif [ "$MODE" = "refine" ] || [ "$MODE" = "reason" ]; then
   # reads; the same caveat about tool names applies).
   exec "$BIN" -p "$AGENT_PROMPT" --settings "$SETTINGS" \
     ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} \
+    "${MCP_ARGS[@]}" \
     --permission-mode default \
     --disallowedTools Edit Write NotebookEdit Bash
 elif [ "$MODE" = "brain" ]; then
@@ -88,11 +103,13 @@ elif [ "$MODE" = "brain" ]; then
   # root's pinned copies granted by exact reads, and proposes on stdout.
   exec "$BIN" -p "$AGENT_PROMPT" --settings "$SETTINGS" \
     ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} \
+    "${MCP_ARGS[@]}" \
     --permission-mode default \
     --disallowedTools Edit Write NotebookEdit Bash WebFetch WebSearch
 else
   # work and act-pr both mutate the worktree; the allowlist differs.
   exec "$BIN" -p "$AGENT_PROMPT" --settings "$SETTINGS" \
     ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} \
+    "${MCP_ARGS[@]}" \
     --permission-mode acceptEdits
 fi

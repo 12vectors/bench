@@ -19,7 +19,20 @@
     "read-only-tools": "enforced",
     "shell-withheld": "enforced",
     "model-selection": "enforced",
-    "progress-report": "prefix-allowlist"
+    "progress-report": "prefix-allowlist",
+    "mcp-isolation": "enforced",
+    "mcp-gateway": "enforced"
+  },
+  "mcp": {
+    "_doc": [
+      "How this adapter hands a run bench's MCP gateway (AGENT_MCP): an",
+      "inline --mcp-config naming only the granted gateway endpoints, its",
+      "Authorization header referencing ${BENCH_MCP_TOKEN} (Claude Code",
+      "expands it from the run's environment, so the token is in no argv and",
+      "no file), and one allow rule per granted tool. `toolName` is how the",
+      "run calls a tool, which the prompt manifest uses."
+    ],
+    "toolName": "mcp__{server}__{tool}"
   },
   "conformance": {
     "_doc": [

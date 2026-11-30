@@ -1,0 +1,284 @@
+"""The MCP gateway: one MCP endpoint per service for agents, a control API
+for the board.
+
+    /r/<service>/mcp     agents. Bearer <per-run token> → the run's grant →
+                         only the granted tools whose definitions are the
+                         ones the operator approved. Everything else is
+                         absent from tools/list and refused on call.
+    /control/...         the board, with the admin token. Health, status,
+                         a service's live tools, its stored credential.
+
+A terminating proxy, not a relay: the agent's session ends here and the
+gateway opens its own upstream, so no upstream credential, URL or session
+ever reaches a run. Server-to-agent requests (sampling, elicitation,
+roots) are never forwarded — the upstream client registers no callback for
+them, so the SDK answers them with an error.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import contextvars
+import time
+
+import anyio
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Mount, Route
+
+from mcp import types
+from mcp.server.lowlevel import Server
+from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+
+import upstream
+from gwstate import NAME_RE, State, definition_hash
+from store import StoreUnavailable, open_store
+
+VERSION = "1"
+_SERVICE: contextvars.ContextVar[str] = contextvars.ContextVar("service")
+_GRANT: contextvars.ContextVar[dict] = contextvars.ContextVar("grant")
+
+
+class Gateway:
+    def __init__(self, root, *, port: int, store_kind: str = "keyring",
+                 passphrase: str = "", call_timeout: float = 120.0,
+                 max_result: int = 1024 * 1024):
+        self.state = State(root)
+        self.port = port
+        self.call_timeout = call_timeout
+        self.max_result = max_result
+        self.store_kind = store_kind
+        self.store = None
+        self.store_problem = None
+        self.oauth = None            # set by oauth.attach (phase 4)
+        self.open_store(passphrase)
+
+    def open_store(self, passphrase: str = "") -> None:
+        try:
+            self.store = open_store(self.state.root, self.store_kind, passphrase)
+            self.store_problem = None
+        except StoreUnavailable as exc:
+            self.store, self.store_problem = None, str(exc)
+
+    def _auth_for(self, name: str, svc: dict):
+        if (svc.get("auth") or {}).get("kind") == "oauth" and self.oauth is not None:
+            return self.oauth.provider(name, svc)
+        return None
+
+    @contextlib.asynccontextmanager
+    async def upstream(self, name: str, svc: dict):
+        async with upstream.session(name, svc, self.store,
+                                    self._auth_for(name, svc)) as client:
+            yield client
+
+    # ── the agent-facing MCP server ─────────────────────────────────
+    async def on_list_tools(self, ctx, params) -> types.ListToolsResult:
+        name, grant = _SERVICE.get(), _GRANT.get()
+        allowed = self.state.granted_tools(grant, name)
+        svc = self.state.service(name)
+        if not allowed or svc is None:
+            return types.ListToolsResult(tools=[])
+        async with self.upstream(name, svc) as client:
+            tools = await upstream.list_all_tools(client)
+        out = []
+        for tool in tools:
+            approved = allowed.get(tool.name)
+            if approved is None:
+                continue
+            if definition_hash(upstream.tool_dict(tool)) != approved:
+                self.state.record(grant.get("agent", ""), {
+                    "service": name, "tool": tool.name, "outcome": "withheld",
+                    "code": "tool-changed",
+                    "detail": "the definition differs from the one approved"})
+                continue
+            out.append(tool)
+        return types.ListToolsResult(tools=out)
+
+    def _refuse(self, grant, name, tool, code, why, arguments=None):
+        self.state.record(grant.get("agent", ""), {
+            "service": name, "tool": tool, "outcome": "refused", "code": code,
+            "detail": why, "arguments": arguments})
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=f"refused ({code}): {why}")],
+            is_error=True)
+
+    async def on_call_tool(self, ctx, params) -> types.CallToolResult:
+        name, grant = _SERVICE.get(), _GRANT.get()
+        tool, arguments = params.name, params.arguments or {}
+        approved = self.state.granted_tools(grant, name).get(tool)
+        if approved is None:
+            return self._refuse(grant, name, tool, "not-granted",
+                                f"{tool} is not granted to this run", arguments)
+        svc = self.state.service(name)
+        if svc is None:
+            return self._refuse(grant, name, tool, "service-disabled",
+                                f"{name} is not enabled on this board", arguments)
+        started = time.monotonic()
+        try:
+            async with self.upstream(name, svc) as client:
+                current = {t.name: t for t in await upstream.list_all_tools(client)}
+                found = current.get(tool)
+                if found is None or definition_hash(upstream.tool_dict(found)) != approved:
+                    return self._refuse(grant, name, tool, "tool-changed",
+                                        "the tool's definition changed since it was "
+                                        "approved; an operator must review it",
+                                        arguments)
+                with anyio.fail_after(self.call_timeout):
+                    result = await client.call_tool(tool, arguments)
+        except TimeoutError:
+            return self._refuse(grant, name, tool, "timeout",
+                                f"no answer within {self.call_timeout:.0f}s", arguments)
+        except Exception as exc:  # noqa: BLE001 — the upstream's failure, said
+            code = "sign-in-needed" if upstream.sign_in_needed(exc) else "upstream-error"
+            return self._refuse(grant, name, tool, code, upstream.describe(exc), arguments)
+        size = len(result.model_dump_json())
+        if size > self.max_result:
+            return self._refuse(grant, name, tool, "result-too-large",
+                                f"the result is {size} bytes; the limit is "
+                                f"{self.max_result}", arguments)
+        self.state.record(grant.get("agent", ""), {
+            "service": name, "tool": tool,
+            "outcome": "error" if result.is_error else "ok",
+            "ms": int((time.monotonic() - started) * 1000), "bytes": size,
+            "arguments": arguments})
+        return result
+
+    # ── HTTP ─────────────────────────────────────────────────────────
+    def _host_ok(self, scope) -> bool:
+        host = dict(scope.get("headers") or []).get(b"host", b"").decode("latin-1")
+        return host in (f"127.0.0.1:{self.port}", f"localhost:{self.port}")
+
+    def app(self) -> Starlette:
+        server = Server("bench-mcp-gateway", version=VERSION,
+                        on_list_tools=self.on_list_tools,
+                        on_call_tool=self.on_call_tool)
+        manager = StreamableHTTPSessionManager(server, stateless=True,
+                                               json_response=True)
+
+        async def agents(scope, receive, send):
+            if scope["type"] != "http":
+                return
+            if not self._host_ok(scope):
+                await JSONResponse({"error": "host"}, status_code=421)(scope, receive, send)
+                return
+            # /r/<service>/mcp[/]
+            parts = [p for p in scope.get("path", "").split("/") if p]
+            if parts and parts[0] == "r":       # Mount keeps its own prefix
+                parts = parts[1:]
+            if len(parts) < 2 or parts[1] != "mcp" or not NAME_RE.match(parts[0]):
+                await JSONResponse({"error": "not found"}, status_code=404)(scope, receive, send)
+                return
+            auth = dict(scope.get("headers") or []).get(b"authorization", b"").decode("latin-1")
+            token = auth[7:] if auth.lower().startswith("bearer ") else ""
+            grant = self.state.grant(token)
+            if grant is None:
+                await JSONResponse({"error": "unauthorized"}, status_code=401,
+                                   headers={"WWW-Authenticate": "Bearer"})(scope, receive, send)
+                return
+            if parts[0] not in (grant.get("services") or {}):
+                await JSONResponse({"error": "forbidden"}, status_code=403)(scope, receive, send)
+                return
+            _SERVICE.set(parts[0])
+            _GRANT.set(grant)
+            await manager.handle_request(scope, receive, send)
+
+        def admin(handler):
+            async def guarded(request: Request):
+                if not self._host_ok(request.scope):
+                    return JSONResponse({"error": "host"}, status_code=421)
+                presented = request.headers.get("authorization", "")
+                if not self.state.admin_ok(presented[7:] if presented.startswith("Bearer ") else ""):
+                    return JSONResponse({"error": "unauthorized"}, status_code=401)
+                return await handler(request)
+            return guarded
+
+        async def health(request):
+            return JSONResponse({"ok": True, "version": VERSION,
+                                 "store": self.store_status()})
+
+        async def status(request):
+            return JSONResponse({"version": VERSION, "store": self.store_status(),
+                                 "services": {n: self.service_status(n, s)
+                                              for n, s in self.state.services().items()}})
+
+        async def tools(request):
+            name = request.path_params["service"]
+            svc = self.state.services().get(name)
+            if svc is None:
+                return JSONResponse({"error": f"no service '{name}'"}, status_code=404)
+            try:
+                async with self.upstream(name, svc) as client:
+                    found = await upstream.list_all_tools(client)
+                    instructions = getattr(client, "instructions", None)
+            except Exception as exc:  # noqa: BLE001
+                if upstream.sign_in_needed(exc):
+                    return JSONResponse({"error": upstream.describe(exc),
+                                         "code": "sign-in-needed"}, status_code=409)
+                return JSONResponse({"error": upstream.describe(exc),
+                                     "code": "unreachable"}, status_code=502)
+            return JSONResponse({"service": name, "instructions": instructions,
+                                 "tools": [{**upstream.tool_dict(t),
+                                            "sha256": definition_hash(upstream.tool_dict(t))}
+                                           for t in found]})
+
+        async def secret(request):
+            name = request.path_params["service"]
+            if not NAME_RE.match(name):
+                return JSONResponse({"error": "bad name"}, status_code=400)
+            if self.store is None:
+                return JSONResponse({"error": self.store_problem,
+                                     "code": "store-unavailable"}, status_code=409)
+            if request.method == "DELETE":
+                self.store.delete(name)
+                return JSONResponse({"ok": True})
+            body = await request.json()
+            key = body.get("apiKey") if isinstance(body, dict) else None
+            if not isinstance(key, str) or not key.strip() or len(key) > 8192:
+                return JSONResponse({"error": "apiKey is required"}, status_code=400)
+            held = self.store.get(name) or {}
+            held["apiKey"] = key.strip()
+            self.store.set(name, held)
+            return JSONResponse({"ok": True})
+
+        async def unlock(request):
+            body = await request.json()
+            self.open_store(str((body or {}).get("passphrase", "")))
+            return JSONResponse({"store": self.store_status()},
+                                status_code=200 if self.store else 409)
+
+        routes = [
+            Route("/control/health", admin(health)),
+            Route("/control/status", admin(status)),
+            Route("/control/tools/{service}", admin(tools)),
+            Route("/control/secret/{service}", admin(secret), methods=["POST", "DELETE"]),
+            Route("/control/unlock", admin(unlock), methods=["POST"]),
+            Mount("/r", app=agents),
+        ]
+        if self.oauth is not None:
+            routes[0:0] = self.oauth.routes(admin)
+
+        @contextlib.asynccontextmanager
+        async def lifespan(_app):
+            async with manager.run():
+                if self.oauth is not None:
+                    async with self.oauth.running():
+                        yield
+                else:
+                    yield
+
+        return Starlette(routes=routes, lifespan=lifespan)
+
+    def store_status(self) -> dict:
+        return {"kind": getattr(self.store, "kind", None),
+                "note": getattr(self.store, "note", ""),
+                "problem": self.store_problem}
+
+    def service_status(self, name: str, svc: dict) -> dict:
+        auth = (svc.get("auth") or {}).get("kind", "none")
+        out = {"enabled": bool(svc.get("enabled", True)), "auth": auth}
+        if auth == "header":
+            out["credential"] = bool(self.store and (self.store.get(name) or {}).get("apiKey"))
+        if auth == "oauth" and self.oauth is not None:
+            out.update(self.oauth.status(name))
+        return out

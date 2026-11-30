@@ -61,7 +61,7 @@ private name of another, and `board.py` imports every core module at
 startup:
 
 ```
-gitproc / records / redact / brainchange < config < githost / assets / agreements / operations / decisiontrace < state / reports / templates / gitrepo / verifierreport / workbase < taskfiles < plans / profiles / execowner / movements / decisions / brain < gatepolicy / reviews / inputs / basechoice / handbook / adoption / braincomments < evidence / resultidentity / artifacts / seedsources < staleness < verify < progress / checkload < acceptance / callers < gates / brainreviews < required / orchestrator < doctor < commands / drive / events / sync < changes / brainwrite / reportfiling / integration < completion < stacks < delivery / stackactions / results / cycletime < agentsettings < settings < setupbase / appinspect < agents / previews / readiness < setuptasks < setupguide < phases < phasescope / archiveall < refine / reasoning / coordinate / braindraft < recovery / brainreconcile / brainthreads < scheduler < ask / attention < routes / watch < httpd < board
+gitproc / records / redact / brainchange < config < githost / assets / agreements / operations / decisiontrace / mcppolicy < state / reports / templates / gitrepo / verifierreport / workbase < taskfiles < plans / profiles / execowner / movements / decisions / brain < gatepolicy / reviews / inputs / basechoice / handbook / adoption / braincomments < evidence / resultidentity / artifacts / seedsources < staleness < verify < progress / checkload < acceptance / callers < gates / brainreviews < required / orchestrator < doctor < commands / drive / events / sync / mcpservice < changes / brainwrite / reportfiling / integration < completion < stacks < delivery / stackactions / results / cycletime < agentsettings < settings < setupbase / appinspect < agents / previews / readiness < setuptasks < setupguide < phases < phasescope / archiveall < refine / reasoning / coordinate / braindraft < recovery / brainreconcile / brainthreads < scheduler < ask / attention < routes / watch < httpd < board
 ```
 
 - `gitproc.py` — running git so a read stays a read: the read verbs, the
@@ -277,6 +277,13 @@ gitproc / records / redact / brainchange < config < githost / assets / agreement
   failures counted rather than raised. Imports `config`, `records` and
   `redact`; reading it writes and launches nothing (see "The decision
   trace: why it acted, and why it did not")
+- `mcppolicy.py` — MCP services, the registry half: the machine-local
+  `manager/local/mcp.json` (no secret in it), its validation, the roles
+  that map bench's agent purposes onto services (`ROLES`), what a run of
+  an intent may see (`visible`), what the gateway is told
+  (`gateway_config`), and the one prompt manifest every agent is given
+  (`prompt_block`). Imports `config`, `records` and `redact` (see "MCP
+  services: registry, gateway and the prompt manifest")
 - `movements.py` — who last moved a card, and whether that makes it this
   board's to orchestrate (task 138, D1): each move's provenance read back
   from the `Bench-Move` trailers `taskfiles` writes on a move's commit and
@@ -315,6 +322,12 @@ gitproc / records / redact / brainchange < config < githost / assets / agreement
   table that says which distances were *not* taken
 - `commands.py` — local commands: a project's chores run against a
   task's worktree
+- `mcpservice.py` — the board's side of the MCP gateway: the gateway's
+  own runtime (built only by an explicit install, from the hash-pinned
+  lock in `mcpgateway/requirements.lock`), its process (started,
+  re-adopted only when provably bench's own, stopped), its control API,
+  and each run's grant — issued at launch as `AGENT_MCP` plus a run
+  token, revoked when the run ends, expired and swept otherwise
 - `events.py` — ingests NORMALIZED events (the adapter contract), session registry
 - `drive.py` — runs the project driver, tracks the one live drive; owns
   scrubbing a drive's log (`scrub`), and calls what composition
@@ -569,11 +582,171 @@ what it can genuinely enforce in a `capabilities.json`, so a profile may
 refuse rather than claim a guarantee the vendor cannot make — see
 "Execution profiles and approved context".
 
+No run inherits the operator's own MCP servers. An adapter that can hold
+its vendor to the MCP configuration bench hands it does so on every
+launch and declares `mcp-isolation` enforced: the claude adapter passes
+`--strict-mcp-config` with a config that names nothing until bench's MCP
+gateway grants a run a service. One that cannot (opencode, today) lists
+`mcp-isolation` as unsupported, with the reason, rather than claiming it.
+See "MCP servers: only what bench hands the run" in
+`manager/core/adapters/README.md`.
+
 Adapters translate their vendor's events into the board's normalized
 schema at the edge — core never sees vendor payloads. That is what keeps
 the board's own code free of any one vendor: swapping adapters swaps the
 binary that does the work, not the board. The full contract, including
 the event schema, lives in `manager/core/adapters/README.md`.
+
+## MCP services: registry, gateway and the prompt manifest
+
+Agents can be given MCP services — a code host, an issue tracker, a docs
+server — under bench's rules: chosen per role, signed in to once,
+reached only through bench, recorded, and explained to the agent in its
+prompt. Nothing is given until a person adds a service, reviews its tools,
+chooses who may see it and enables it. With no service, a run is given
+none, and the operator's own MCP configuration never reaches it (see
+"Agent adapters").
+
+**Settings → MCP services** lists every service: name and description,
+URL, authentication and its state (`OAuth — signed in`, `sign-in needed`,
+`API key — stored`, `None`), when its token expires and whether it renews,
+an Enabled/Disabled switch (armed, then fired), and the roles it is
+visible to. **+ Add service** is a sequence of separate acts, and nothing
+is granted to any run until the last:
+
+1. **Name and URL**, then **Discover**: the gateway probes the URL and
+   reads its protected-resource and authorization-server metadata
+   (RFC 9728, RFC 8414). It says whether the service takes OAuth (and via
+   which issuer, which scopes, how a client registers), an API key, or
+   nothing. Nothing is stored.
+2. **Save**: the service is saved **disabled and visible to no role**. An
+   API key typed here is sent once, to the gateway's token store.
+3. **Sign in** (OAuth): the gateway registers a client (dynamic client
+   registration, or a client-ID metadata document) and starts the
+   authorization-code flow with PKCE; the sign-in page opens in a new tab
+   and returns to `/settings/mcp/callback` on the board's own origin, whose
+   page posts the code back. That GET writes nothing.
+4. **Tools**: the gateway lists them live. Tick the ones agents may use and
+   say what each does (**Reads** or **Writes**, defaulting to the
+   service's own hint). Ticking approves that tool's exact definition —
+   its description, schema and annotations, by sha256.
+5. **Description, usage and roles**, then **Save** and **Enable**.
+
+| Role | Agent purposes | Sees |
+| --- | --- | --- |
+| Coding agent | Implementation, PR fixes (`work`, `act-pr`) | read and write tools |
+| Reviewer | PR review, relevance review (`review`) | **read** tools only |
+| Planning | Card refinement, orchestrator reasoning (`refine`, `reason`) | **read** tools only |
+| Brain / knowledge | Brain Agent drafting rounds (`brain`) | **read** tools only |
+
+`mcppolicy.ROLES` is the one table; a new kind of agent gets a role there.
+A Brain seed draft and a classification evaluation are given no MCP
+service, as they are given no handbook: each reads exactly the sources a
+person approved for it. Refinement, reasoning (an Ask included) and a
+Brain drafting round are told about their services at the end of
+`{context}`, in the same common block.
+
+### The gateway: a terminating proxy, not a relay
+
+`manager/core/mcpgateway/` is a separate program on loopback
+(`BOARD_MCP_PORT`, 26072), built on the reference Python MCP SDK in a venv
+of its own. Bench core is stdlib-only and imports none of it, and the
+architecture test holds the package to importing no core module. The
+board starts it while an enabled service exists, re-adopts it after a
+restart only when `/proc` shows it is bench's own, and leaves it running
+across a board restart so running agents keep their access.
+
+An agent's MCP session ends at the gateway, and the gateway opens its own
+upstream. So:
+
+- **The agent never holds a service's credential.** It holds a per-run
+  token (`BENCH_MCP_TOKEN`), which the gateway checks against a grant file
+  the board wrote at launch and deletes when the run ends; a grant also
+  expires after `BOARD_MCP_GRANT_HOURS`, and the board sweeps grants of
+  runs that are gone.
+- **Only granted tools exist.** `tools/list` is the upstream list
+  intersected with the grant and with the approved definitions; a call to
+  anything else is refused (`not-granted`) and recorded.
+- **A changed definition is withheld** (`tool-changed`) until a person
+  reviews it again — a description that starts asking for secrets is a
+  different tool.
+- **Upstream-to-agent requests** (sampling, elicitation, roots) are never
+  forwarded.
+- **Every call is recorded** in `manager/local/state/mcp/calls/<run>.jsonl`:
+  outcome, duration, size, and the arguments as a digest plus a scrubbed,
+  clipped preview.
+- Wrong or revoked token: 401. A service not in the grant: 403. A `Host`
+  that is not loopback: 421.
+
+**Tokens and renewal.** OAuth tokens, client registrations and API keys
+are stored in the OS keystore through `keyring`. Where there is none (a
+headless Linux machine usually has no Secret Service), adding a
+credentialed service is refused by name unless the operator opts in to
+`BOARD_MCP_TOKEN_STORE=encrypted-file`: one 0600 file, Fernet-encrypted
+under a scrypt-derived key from a passphrase given to the gateway
+(`BENCH_MCP_PASSPHRASE`, or **Unlock** in Settings after each start). It
+keeps tokens out of backups and copies, not away from the same user's
+processes, and Settings says so. Plaintext is never a fallback. The
+gateway renews every token before it expires (80 % of its lifetime, or
+five minutes before, whichever is sooner), with backoff; a refresh that
+fails leaves the service `sign-in needed`.
+
+**The runtime** is installed only by an armed **Install gateway runtime**
+(or `board.py --mcp-install`), from the hash-pinned
+`mcpgateway/requirements.lock`, into `manager/local/state/mcp/runtime/`. A
+runtime built from another lock is out of date and is not started.
+
+### What a run is given
+
+At launch (`agents._profiled` → `mcpservice.attach`), the services the
+run's role may see are read from the registry, and each one usable now —
+the gateway running, the service signed in or its key stored — is frozen
+into the run's manifest (`mcp`: names, tools, definition hashes, and what
+was left out and why). Visibility never refuses a launch: a service that
+cannot be used now is left out with a note. `agents.launch` hands the
+adapter `AGENT_MCP` (the gateway endpoints and tool names) and the run's
+token; `agents.finish` revokes it.
+
+**One common prompt block.** Every agent given a service is told, in its
+prompt, which services and tools it may use, each service's description
+and usage, and each tool as the run calls it — the same block whatever
+the harness (`mcppolicy.prompt_block`, the `{mcp}` placeholder in every
+launch template, offered and required by none; an older local override
+gets it at the end of `{context}`). The operator's words are trusted; a
+service's own tool descriptions are clipped, scrubbed and framed as
+data. With nothing granted the block is empty and the prompt is byte for
+byte what it was.
+
+**The only harness-specific part** is a few lines in each adapter that
+point its CLI at the granted gateway endpoints:
+
+- **claude** — always `--strict-mcp-config`; `--mcp-config` names only the
+  gateway endpoints, its `Authorization` header referencing
+  `${BENCH_MCP_TOKEN}` (expanded by Claude Code, so the token is in no argv
+  and no file); one allow rule `mcp__<service>__<tool>` per granted tool.
+  `mcp-isolation` and `mcp-gateway` enforced.
+- **opencode** — one `remote` server per granted endpoint in the run's own
+  config file (0600, removed at exit). `mcp-gateway` enforced;
+  `mcp-isolation` unsupported, said with its reason.
+
+A grant naming anything but bench's loopback endpoint for that service
+refuses the launch (exit 65) rather than being rendered more broadly.
+
+**Records** (all machine-local, under `manager/local/`): `mcp.json` (the
+registry, no secret), `state/mcp/gateway.json` (what the gateway is told),
+`state/mcp/grants/` and `state/mcp/runs/` (per-run grants), `state/mcp/calls/`
+(the audit), `state/mcp/history.jsonl` (registry changes, names only),
+`state/mcp/runtime/` and `state/mcp/gateway.log`.
+
+**Tested.** `tests/test_mcp_policy.py` (registry, roles, the manifest, grants
+— stdlib), `tests/test_adapter_mcp_isolation.py` (both adapters' rendering
+and refusals), `tests/test_mcp_gateway_static.py` (grants, audit, the lock),
+and `tests/test_mcp_gateway.py`, which runs the real gateway against
+fixture services (`tests/fixtures/mcp/servers.py`, including an OAuth
+authorization server) when a runtime is present (`BENCH_MCP_TEST_PYTHON`):
+discovery, sign-in with DCR and PKCE, renewal, granted and refused calls,
+drift, revocation, the API-key path and both token stores. Whether a real
+model uses the tools well is not something any of these show.
 
 ## Drives
 

@@ -1,0 +1,483 @@
+"""The board's side of the MCP gateway: its runtime, its process, and the
+grants each run is given.
+
+    runtime   the gateway's own venv (state/mcp/runtime/), built only by an
+              explicit install from the hash-pinned lock in
+              core/mcpgateway/requirements.lock. Bench core never imports
+              anything from it. A runtime built from another lock is out of
+              date and is not started.
+    daemon    one gateway process on loopback (BOARD_MCP_PORT, 26072), its
+              own process group, an owner token in its environment. Started
+              while an enabled service exists and the runtime is current;
+              re-adopted after a board restart only when /proc proves it is
+              bench's own; never signalled otherwise. It outlives a board
+              restart on purpose: running agents keep their access.
+    grants    per run: the services and tools the run's role may use, a
+              fresh token, and a file the gateway reads. Issued at launch,
+              revoked when the board sees the run end, expired after
+              BOARD_MCP_GRANT_HOURS whatever happens, and swept when the run
+              they were issued for is no longer running.
+
+What a run is granted is decided here once, recorded in its manifest
+(`found["mcp"]`), and rendered by its adapter from `AGENT_MCP`. The token
+travels as `BENCH_MCP_TOKEN` and nowhere else: not in a manifest, a prompt,
+a log or the page.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import secrets
+import shutil
+import signal
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import config
+import mcppolicy
+import records
+import state
+
+OWNER_ENV = "BENCH_MCP_OWNER"
+PORT = int(config.setting("BOARD_MCP_PORT", "26072") or 26072)
+GRANT_HOURS = float(config.setting("BOARD_MCP_GRANT_HOURS", "12") or 12)
+TOKEN_STORE = config.setting("BOARD_MCP_TOKEN_STORE", "keyring").strip() or "keyring"
+CALL_TIMEOUT = config.setting("BOARD_MCP_CALL_TIMEOUT", "120").strip() or "120"
+STATUS_TTL = 10.0
+_LOCK = threading.RLock()
+_STATUS: dict = {"at": 0.0, "value": None}
+_BACKOFF: dict = {"next": 0.0, "failures": 0}
+
+
+def root() -> Path:
+    return config.STATE / "mcp"
+
+
+def gateway_dir() -> Path:
+    return config.CORE / "mcpgateway"
+
+
+def runtime_dir() -> Path:
+    return root() / "runtime"
+
+
+def runtime_python() -> Path:
+    return runtime_dir() / "bin" / "python"
+
+
+# ── the runtime ──────────────────────────────────────────────────────
+def lock_hash() -> str:
+    try:
+        return hashlib.sha256((gateway_dir() / "requirements.lock").read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
+def runtime_status() -> dict:
+    """Installed, current, or neither — and why."""
+    python = runtime_python()
+    if not python.is_file():
+        return {"state": "not-installed", "why": "the gateway runtime is not "
+                "installed — Install gateway runtime in Settings → MCP services"}
+    try:
+        stamp = (runtime_dir() / ".bench-lock").read_text().strip()
+    except OSError:
+        stamp = ""
+    if stamp != lock_hash():
+        return {"state": "out-of-date", "why": "the gateway runtime was built from "
+                "another lock — reinstall it"}
+    return {"state": "current", "why": ""}
+
+
+def install() -> dict:
+    """Build the runtime from the pinned lock. Downloads from PyPI. Only a
+    person's click (or `board.py --mcp-install`) calls this."""
+    lock = gateway_dir() / "requirements.lock"
+    target = runtime_dir()
+    staging = target.with_name("runtime.new")
+    shutil.rmtree(staging, ignore_errors=True)
+    uv = shutil.which("uv")
+    try:
+        if uv:
+            steps = [[uv, "venv", "-q", "--python", "python3", str(staging)],
+                     [uv, "pip", "install", "-q", "--require-hashes", "--python",
+                      str(staging / "bin" / "python"), "-r", str(lock)]]
+        else:
+            steps = [["python3", "-m", "venv", str(staging)],
+                     [str(staging / "bin" / "python"), "-m", "pip", "install", "-q",
+                      "--require-hashes", "-r", str(lock)]]
+        for argv in steps:
+            done = subprocess.run(argv, capture_output=True, text=True, timeout=900)
+            if done.returncode != 0:
+                shutil.rmtree(staging, ignore_errors=True)
+                return {"ok": False, "why": (done.stderr or done.stdout)[-1500:]}
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        shutil.rmtree(staging, ignore_errors=True)
+        return {"ok": False, "why": str(exc)}
+    (staging / ".bench-lock").write_text(lock_hash() + "\n")
+    stop()
+    shutil.rmtree(target, ignore_errors=True)
+    staging.rename(target)
+    return {"ok": True, "how": "uv" if uv else "pip", **runtime_status()}
+
+
+# ── the daemon ───────────────────────────────────────────────────────
+def admin_token() -> str:
+    path = root() / "admin.token"
+    try:
+        return path.read_text().strip()
+    except OSError:
+        pass
+    root().mkdir(parents=True, exist_ok=True)
+    token = secrets.token_urlsafe(32)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.write(fd, token.encode())
+    finally:
+        os.close(fd)
+    return token
+
+
+def _daemon() -> dict:
+    try:
+        return json.loads((root() / "daemon.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def _owned(record: dict) -> bool:
+    pid, owner = record.get("pid"), record.get("owner")
+    if not pid or not owner:
+        return False
+    try:
+        raw = Path(f"/proc/{int(pid)}/environ").read_bytes()
+    except (OSError, ValueError):
+        return False
+    return f"{OWNER_ENV}={owner}".encode() in raw.split(b"\0")
+
+
+def control(method: str, path: str, body: dict | None = None,
+            timeout: float = 30.0) -> tuple[int, dict]:
+    """One call to the gateway's control API. (0, {...}) when it does not
+    answer at all."""
+    port = _daemon().get("port") or PORT
+    data = json.dumps(body).encode() if body is not None else None
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{port}/control/{path}", data=data, method=method,
+        headers={"Authorization": f"Bearer {admin_token()}",
+                 "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as answer:
+            return answer.status, json.loads(answer.read() or b"{}")
+    except urllib.error.HTTPError as exc:
+        try:
+            return exc.code, json.loads(exc.read() or b"{}")
+        except ValueError:
+            return exc.code, {}
+    except (OSError, ValueError) as exc:
+        return 0, {"error": f"the gateway did not answer: {exc}"}
+
+
+def health() -> dict | None:
+    code, found = control("GET", "health", timeout=3)
+    return found if code == 200 else None
+
+
+def write_config() -> None:
+    """The gateway's view of the registry: how to reach each service."""
+    target = root() / "gateway.json"
+    body = json.dumps(mcppolicy.gateway_config(), indent=1, sort_keys=True) + "\n"
+    try:
+        if target.read_text() == body:
+            return
+    except OSError:
+        pass
+    records.write_text(target, body, durable=True)
+    _STATUS["at"] = 0.0
+
+
+def start() -> dict:
+    with _LOCK:
+        if runtime_status()["state"] != "current":
+            return {"ok": False, **runtime_status()}
+        record = _daemon()
+        if _owned(record) and health() is not None:
+            return {"ok": True, "adopted": True, "port": record["port"]}
+        write_config()
+        admin_token()
+        owner = secrets.token_hex(8)
+        env = {k: v for k, v in config.child_env().items()
+               if not k.startswith(("AGENT_", "BOARD_RUN", "BOARD_PROGRESS"))}
+        env[OWNER_ENV] = owner
+        log = (root() / "gateway.log").open("ab")
+        try:
+            proc = subprocess.Popen(
+                [str(runtime_python()), "-I", str(gateway_dir() / "gateway.py"),
+                 "--state", str(root()), "--port", str(PORT),
+                 "--store", TOKEN_STORE, "--call-timeout", CALL_TIMEOUT],
+                stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                env=env, start_new_session=True)
+        finally:
+            log.close()
+        records.write_text(root() / "daemon.json", json.dumps(
+            {"pid": proc.pid, "port": PORT, "owner": owner, "started": time.time()}))
+        for _ in range(100):
+            if health() is not None:
+                _BACKOFF.update(next=0.0, failures=0)
+                return {"ok": True, "port": PORT}
+            if proc.poll() is not None:
+                break
+            time.sleep(0.1)
+        _BACKOFF["failures"] += 1
+        _BACKOFF["next"] = time.time() + min(10 * 2 ** _BACKOFF["failures"], 600)
+        return {"ok": False, "why": "the gateway did not start — read "
+                                    "manager/local/state/mcp/gateway.log"}
+
+
+def ensure() -> dict:
+    """The gateway running, for a person's action that needs it now (a
+    discovery, a sign-in): started if the runtime is current and it is
+    not answering. Never installs anything."""
+    runtime = runtime_status()
+    if runtime["state"] != "current":
+        return {"ok": False, **runtime}
+    if health() is not None:
+        return {"ok": True}
+    _BACKOFF["next"] = 0.0
+    return start()
+
+
+def stop() -> bool:
+    """Stop the gateway only when it is provably bench's own."""
+    record = _daemon()
+    if not _owned(record):
+        return False
+    try:
+        os.killpg(int(record["pid"]), signal.SIGTERM)
+    except OSError:
+        return False
+    for _ in range(50):
+        if not _owned(record):
+            break
+        time.sleep(0.1)
+    else:
+        try:
+            os.killpg(int(record["pid"]), signal.SIGKILL)
+        except OSError:
+            pass
+    _STATUS["at"] = 0.0
+    return True
+
+
+def status(force: bool = False) -> dict:
+    """The gateway's own reading, cached for a few seconds: daemon,
+    store, and each service's sign-in state."""
+    if not force and _STATUS["value"] is not None and time.time() - _STATUS["at"] < STATUS_TTL:
+        return _STATUS["value"]
+    code, found = control("GET", "status", timeout=5)
+    value = {"running": code == 200, "store": found.get("store") if code == 200 else None,
+             "services": found.get("services", {}) if code == 200 else {},
+             "runtime": runtime_status(), "port": _daemon().get("port") or PORT,
+             "tokenStore": TOKEN_STORE}
+    _STATUS.update(at=time.time(), value=value)
+    return value
+
+
+# ── per-run grants ───────────────────────────────────────────────────
+def _adapter_mcp(harness: str) -> dict:
+    """What the harness declares about MCP: whether it can be handed gateway
+    services at all, and how it spells a tool's name."""
+    adapter = config.adapter_dir(harness)
+    try:
+        data = json.loads((adapter / "capabilities.json").read_text()) if adapter else {}
+    except (OSError, ValueError):
+        data = {}
+    block = data.get("mcp") if isinstance(data.get("mcp"), dict) else {}
+    fmt = block.get("toolName") if isinstance(block.get("toolName"), str) else ""
+    able = (data.get("capabilities") or {}).get("mcp-gateway") == "enforced" \
+        and "{server}" in fmt and "{tool}" in fmt
+    return {"able": able, "toolName": fmt}
+
+
+def usable(name: str, auth: str, gateway: dict) -> str | None:
+    """Why a visible service cannot be handed to a run now, or None."""
+    if not gateway.get("running"):
+        return "the MCP gateway is not running"
+    found = (gateway.get("services") or {}).get(name) or {}
+    if auth == "oauth" and not found.get("signedIn"):
+        return "sign-in needed"
+    if auth == "header" and not found.get("credential"):
+        return "no API key is stored"
+    return None
+
+
+def plan(intent: str, harness: str) -> dict:
+    """What a run of this intent on this harness would be granted, and
+    what is left out and why. Visibility is not a requirement: a service
+    that cannot be used now is left out with a note, never a refusal."""
+    visible = mcppolicy.visible(intent)
+    adapter = _adapter_mcp(harness)
+    out = {"services": [], "omitted": [], "toolName": adapter["toolName"],
+           "role": mcppolicy.role_of(intent)}
+    if not visible:
+        return out
+    if not adapter["able"]:
+        out["omitted"] = [{"name": s["name"], "why": f"the {harness} harness "
+                           "cannot be handed MCP services"} for s in visible]
+        return out
+    gateway = status()
+    for svc in visible:
+        why = usable(svc["name"], svc["auth"], gateway)
+        if why:
+            out["omitted"].append({"name": svc["name"], "why": why})
+        else:
+            out["services"].append(svc)
+    return out
+
+
+def attach(found: dict, intent: str) -> dict:
+    """Freeze the MCP grant into a launch's manifest."""
+    harness = ((found.get("selection") or {}).get("harness") or {}).get("name") or ""
+    found["mcp"] = plan(intent, harness)
+    found["mcp"]["block"] = hashlib.sha256(
+        prompt_block(found).encode()).hexdigest()[:16]
+    return found
+
+
+def prompt_block(found: dict | None) -> str:
+    grant = (found or {}).get("mcp") or {}
+    return mcppolicy.prompt_block(grant.get("services"), grant.get("toolName") or "")
+
+
+def with_context(context: str, found: dict | None) -> str:
+    """For a prompt whose template has no `{mcp}` (refinement, reasoning,
+    a Brain draft): the same common block, after the run's context."""
+    block = prompt_block(found)
+    if not block:
+        return context
+    return f"{context}\n\n{block}" if context else block
+
+
+def _runs_dir() -> Path:
+    return root() / "runs"
+
+
+def issue(agent_id: str, found: dict | None, pid: int | None = None) -> dict:
+    """The environment a launch adds: AGENT_MCP for the adapter, and the
+    run's own token. Empty when nothing is granted — the adapter is then
+    given exactly the environment it always was."""
+    grant = (found or {}).get("mcp") or {}
+    services = grant.get("services") or []
+    if not services:
+        return {}
+    token = secrets.token_urlsafe(32)
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    port = _daemon().get("port") or PORT
+    expires = time.time() + GRANT_HOURS * 3600
+    record = {"v": 1, "tokenHash": digest, "agent": agent_id,
+              "intent": (found or {}).get("intent"), "role": grant.get("role"),
+              "issued": time.time(), "expires": expires,
+              "services": {s["name"]: {"tools": {t["name"]: t["sha256"] for t in s["tools"]}}
+                           for s in services}}
+    with _LOCK:
+        records.write_text(root() / "grants" / f"{digest}.json",
+                           json.dumps(record), durable=True)
+        records.write_text(_runs_dir() / f"{agent_id}.json", json.dumps(
+            {"tokenHash": digest, "expires": expires, "pid": pid}))
+    adapter = {"v": 1, "services": [
+        {"name": s["name"], "url": f"http://127.0.0.1:{port}/r/{s['name']}/mcp",
+         "tools": [t["name"] for t in s["tools"]]} for s in services]}
+    return {"AGENT_MCP": json.dumps(adapter), "BENCH_MCP_TOKEN": token}
+
+
+def note_pid(agent_id: str, pid: int) -> None:
+    path = _runs_dir() / f"{agent_id}.json"
+    try:
+        record = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return
+    record["pid"] = pid
+    records.write_text(path, json.dumps(record))
+
+
+def revoke(agent_id: str) -> bool:
+    """The run has ended: its token stops working at once."""
+    with _LOCK:
+        path = _runs_dir() / f"{agent_id}.json"
+        try:
+            record = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return False
+        digest = str(record.get("tokenHash", ""))
+        if len(digest) == 64:
+            (root() / "grants" / f"{digest}.json").unlink(missing_ok=True)
+        path.unlink(missing_ok=True)
+        return True
+
+
+def _alive(pid) -> bool:
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def sweep() -> int:
+    """Revoke grants whose run is over: expired, or a process that is gone
+    and not one this board is still tracking as running."""
+    revoked = 0
+    with state.LOCK:
+        running = {aid for aid, rec in state.AGENTS.items()
+                   if rec.get("status") == "running"}
+    try:
+        found = list(_runs_dir().glob("*.json"))
+    except OSError:
+        return 0
+    for path in found:
+        agent_id = path.stem
+        try:
+            record = json.loads(path.read_text())
+        except (OSError, ValueError):
+            record = {}
+        expired = float(record.get("expires") or 0) < time.time()
+        gone = agent_id not in running and record.get("pid") and not _alive(record["pid"])
+        if expired or gone:
+            revoked += bool(revoke(agent_id))
+    for orphan in (root() / "grants").glob("*.json") if (root() / "grants").is_dir() else ():
+        try:
+            if float(json.loads(orphan.read_text()).get("expires") or 0) < time.time():
+                orphan.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            orphan.unlink(missing_ok=True)
+    return revoked
+
+
+def wanted() -> bool:
+    return any(s.get("enabled") for s in mcppolicy.services())
+
+
+def beat() -> None:
+    """One supervision pass: config, process, grants. Never raises."""
+    try:
+        if not wanted() and not _daemon():
+            return
+        write_config()
+        if wanted() and runtime_status()["state"] == "current" \
+                and time.time() >= _BACKOFF["next"] and health() is None:
+            start()
+        sweep()
+    except Exception:  # noqa: BLE001 — a beat must not take the board down
+        pass
+
+
+def loop(interval: float = 15.0) -> None:
+    while True:
+        beat()
+        time.sleep(interval)

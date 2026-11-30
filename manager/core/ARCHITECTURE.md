@@ -40,7 +40,7 @@ composition.
 ```architecture current
 L0  gitproc records redact brainchange
 L1  config
-L2  githost assets agreements operations decisiontrace
+L2  githost assets agreements operations decisiontrace mcppolicy
 L3  state reports templates gitrepo verifierreport workbase
 L4  taskfiles
 L5  plans profiles execowner movements decisions brain
@@ -53,7 +53,7 @@ L11 acceptance callers
 L12 gates brainreviews
 L13 required orchestrator
 L14 doctor
-L15 commands drive events sync
+L15 commands drive events sync mcpservice
 L16 changes brainwrite reportfiling integration
 L17 completion
 L18 stacks
@@ -476,7 +476,7 @@ be checked against it when they land. Not enforced.
 ```architecture proposed
 L0  gitproc records redact brainchange
 L1  config
-L2  state reports templates gitrepo assets verifierreport agreements operations workbase decisiontrace
+L2  state reports templates gitrepo assets verifierreport agreements operations workbase decisiontrace mcppolicy
 L3  githost
 L4  taskfiles
 L5  profiles plans execowner movements decisions brain
@@ -488,7 +488,7 @@ L10 progress checkload
 L11 acceptance callers
 L12 gates brainreviews
 L13 required doctor orchestrator
-L14 events drive sync commands
+L14 events drive sync commands mcpservice
 L15 changes brainwrite reportfiling integration
 L16 completion
 L17 stacks
@@ -832,5 +832,5 @@ function-imports 0
 private-reaches 0
 dynamic-patch-targets 3
 provider-vocabulary 180
-routes 203
+routes 215
 ```

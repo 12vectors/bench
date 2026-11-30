@@ -70,6 +70,7 @@ import brainwrite
 import config
 import gitrepo
 import handbook
+import mcpservice
 import profiles
 import records
 import redact
@@ -906,6 +907,10 @@ def _launch(draft: dict, *, continue_request: str) -> None:
     # the handbook's index and its supplied entries, as guidance (task 203):
     # pinned in this round's own bundle, never a citable source
     handbook.attach(found, INTENT)
+    # MCP services the Brain role may use (read tools only). A seed draft
+    # and an evaluation are given none: they read exactly the sources a
+    # person approved, as they are given no handbook
+    mcpservice.attach(found, INTENT)
     profiles.pin(found, base=pin_dir())
     pinned: dict[str, str] = {}
     expected = {s["ref"]: s["sha256"] for s in sel["sources"]}
@@ -941,7 +946,7 @@ def _launch(draft: dict, *, continue_request: str) -> None:
                else "") + ".") if sel["excluded"] else "",
         "contract": contract_text(draft, round_no),
         "guidance_read_only": config.prompt_guidance(checks=False),
-        "context": profiles.handbook_block(found),
+        "context": mcpservice.with_context(profiles.handbook_block(found), found),
     }
     if round_no >= config.BRAIN_DRAFT_ROUNDS:
         fields["conversation"] += ("\n\nThis is the LAST round: you must answer with a "

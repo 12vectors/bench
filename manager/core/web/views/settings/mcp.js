@@ -1,0 +1,498 @@
+/* Settings → MCP services: which MCP services bench's agents may use, who
+   may see each one, and its sign-in.
+
+   Everything here is read from `GET /api/mcp` — the registry as the
+   server validated it, the roles, and the gateway's own reading (runtime,
+   process, token store, each service's sign-in). Every write is one
+   explicit act through `POST /api/mcp/…` behind the policy door, and the
+   ones that change what agents can do arm before they fire. Credentials
+   never reach this page: an API key typed here is sent once, to the
+   gateway's token store, and an OAuth token is only ever the gateway's.
+
+   The add flow is a sequence of separate acts — discover, save (disabled),
+   sign in, review the tools, choose roles and enable — so nothing is
+   granted to any run until the last step, and every step can stop. */
+import { S } from '../../app/state.js';
+import { fetch } from '../../lib/api.js';
+import { $, esc } from '../../lib/dom.js';
+import { toast } from '../../lib/toast.js';
+import { spanel, sref } from './overview.js';
+
+const HEADERS = { 'Content-Type': 'application/json', 'X-Bench-Settings': '1' };
+
+async function call(action, body) {
+  try {
+    const res = await fetch(`/api/mcp/${action}`, {
+      method: 'POST', headers: HEADERS, body: JSON.stringify(body || {}) });
+    const data = await res.json().catch(() => ({}));
+    return { ok: res.ok, status: res.status, data };
+  } catch (e) {
+    return { ok: false, status: 0, data: { error: 'the board could not be asked' } };
+  }
+}
+
+async function fetchMcp() {
+  S.mcpFetching = true;
+  try {
+    const res = await fetch('/api/mcp');
+    const data = await res.json();
+    S.mcp = data.mcp || null;
+    S.mcpError = res.ok ? null : (data.error || 'MCP services could not be read');
+  } catch (e) {
+    S.mcpError = 'the board could not be asked';
+  } finally {
+    S.mcpFetching = false;
+    rerender();
+  }
+}
+
+function rerender() {
+  if (S.view === 'settings' && S.settingsSection === 'mcp' && S.mcpRender) S.mcpRender();
+}
+
+/* ── words ──────────────────────────────────────────────────────────── */
+function authWords(svc, gw) {
+  const kind = (svc.auth || {}).kind || 'none';
+  const st = ((gw && gw.services) || {})[svc.name] || {};
+  if (kind === 'none') return ['None', 'configured'];
+  if (kind === 'header') return st.credential ? ['API key — stored', 'configured']
+    : ['API key — none stored', 'blocked'];
+  if (st.pending) return ['OAuth — signing in', 'configured-untested'];
+  if (st.refreshError) return ['OAuth — sign-in needed', 'failed'];
+  return st.signedIn ? ['OAuth — signed in', 'verified'] : ['OAuth — sign-in needed', 'blocked'];
+}
+
+function expiryWords(svc, gw) {
+  const st = ((gw && gw.services) || {})[svc.name] || {};
+  if (!st.expiresAt) return '';
+  const mins = Math.round((st.expiresAt * 1000 - Date.now()) / 60000);
+  const when = mins < 0 ? 'expired' : mins < 90 ? `expires in ${mins} min`
+    : `expires in ${Math.round(mins / 60)} h`;
+  return st.canRenew ? `${when} · renews automatically` : `${when} · no refresh token`;
+}
+
+function roleChips(svc, roles) {
+  const on = new Set(svc.roles || []);
+  const chips = roles.filter(r => on.has(r.id))
+    .map(r => `<span class="sbadge">${esc(r.label)}</span>`);
+  return chips.length ? chips.join(' ') : '<span class="shelp">Visible to no role</span>';
+}
+
+/* ── the runtime, gateway and token store ───────────────────────────── */
+function gatewayPanel(m) {
+  const gw = m.gateway || {}, rt = gw.runtime || {};
+  const store = gw.store || {};
+  const rows = [];
+  rows.push(`<div class="srow sline"><span class="sname">Gateway runtime</span>` +
+    `<span class="sval">${rt.state === 'current' ? 'Installed and current'
+      : rt.state === 'out-of-date' ? 'Out of date' : 'Not installed'}` +
+    (rt.why ? `<span class="shelp">${esc(rt.why)}</span>` : '') + `</span>` +
+    (rt.state === 'current' ? '' :
+      `<button class="sb${S.mcpArmed === 'install' ? ' armed' : ''}" data-mcpact="install" ` +
+      `aria-label="${S.mcpArmed === 'install' ? 'confirm: install' : 'install'} the gateway runtime">` +
+      `${S.mcpArmed === 'install' ? 'Confirm: download and install' : 'Install gateway runtime'}</button>`) +
+    `</div>`);
+  rows.push(`<div class="srow sline"><span class="sname">Gateway</span>` +
+    `<span class="sval">${gw.running ? `Running on 127.0.0.1:${esc(gw.port)}`
+      : 'Not running'}<span class="shelp">${gw.running
+      ? 'Agents reach their granted services through it; it holds every credential.'
+      : 'It starts when a service is enabled and the runtime is installed.'}</span></span></div>`);
+  const storeText = store.problem
+    ? `<span class="bad">${esc(store.problem)}</span>`
+    : store.kind ? esc(store.note || store.kind) : esc(gw.tokenStore || 'keyring');
+  const unlock = store.problem && /passphrase/.test(store.problem)
+    ? `<div class="frow"><label for="mcp-pass">Passphrase</label>` +
+      `<input id="mcp-pass" type="password" autocomplete="off">` +
+      `<button class="sb" data-mcpact="unlock">Unlock</button></div>` : '';
+  rows.push(`<div class="srow sline"><span class="sname">Token store</span>` +
+    `<span class="sval">${storeText}${unlock}</span></div>`);
+  return spanel('Gateway', '', rows.join('') +
+    sref('What the gateway is, and what it is not',
+      `<p>A separate process on loopback that ends each agent's MCP session and opens its ` +
+      `own to the service. Agents hold a per-run token; the service's credential stays in ` +
+      `the gateway. A grant names tools, and a tool whose definition changed since it was ` +
+      `approved is withheld until it is reviewed again.</p>` +
+      `<p>Installing the runtime downloads pinned packages from PyPI into ` +
+      `<code>manager/local/state/mcp/runtime/</code>. Bench core never imports them.</p>`));
+}
+
+/* ── the list ──────────────────────────────────────────────────────── */
+function serviceRow(svc, m) {
+  const [auth, word] = authWords(svc, m.gateway);
+  const expiry = expiryWords(svc, m.gateway);
+  const armKey = `enable:${svc.name}`;
+  const armed = S.mcpArmed === armKey;
+  const next = !svc.enabled;
+  const tools = Object.keys(svc.tools || {}).length;
+  return `<div class="srow mcprow" data-mcprow="${esc(svc.name)}">` +
+    `<span class="sname"><b>${esc(svc.name)}</b>` +
+    (svc.description ? `<span class="shelp">${esc(svc.description)}</span>` : '') + `</span>` +
+    `<span class="sval"><span class="mono">${esc(svc.url)}</span>` +
+    `<span class="shelp"><span class="sw ${esc(word)}">${esc(auth)}</span>` +
+    (expiry ? ` ${esc(expiry)}` : '') + ` · ${tools} tool${tools === 1 ? '' : 's'}</span>` +
+    `<span class="shelp">${roleChips(svc, m.roles)}</span></span>` +
+    `<span class="acts">` +
+    `<button class="sb${armed ? ' armed' : ''}" data-mcpact="enable" data-mcpname="${esc(svc.name)}" ` +
+    `role="switch" aria-checked="${svc.enabled ? 'true' : 'false'}" ` +
+    `aria-label="${armed ? 'confirm: ' : ''}${next ? 'enable' : 'disable'} ${esc(svc.name)}">` +
+    `${armed ? `Confirm: ${next ? 'enable' : 'disable'}` : svc.enabled ? 'Enabled' : 'Disabled'}</button>` +
+    `<button class="sb link" data-mcpact="open" data-mcpname="${esc(svc.name)}" ` +
+    `aria-expanded="${S.mcpOpen === svc.name ? 'true' : 'false'}">` +
+    `${S.mcpOpen === svc.name ? 'Close' : 'Open'}</button></span></div>` +
+    (S.mcpOpen === svc.name ? serviceDetail(svc, m) : '');
+}
+
+/* ── one service, opened ────────────────────────────────────────────── */
+/* The editor's copy of one service. It follows the registry while nobody
+   has changed anything in it, so a repaint landing mid-save never shows an
+   older reading; once a person edits, their edit is kept across repaints
+   until it is saved or the service is closed. */
+function editFor(svc) {
+  const rev = (S.mcp && S.mcp.revision) || '';
+  const e = S.mcpEdit;
+  if (!e || e.name !== svc.name || (e.rev !== rev && !e.dirty)) {
+    S.mcpEdit = { name: svc.name, rev, dirty: false,
+                  description: svc.description || '', usage: svc.usage || '',
+                  roles: [...(svc.roles || [])],
+                  tools: JSON.parse(JSON.stringify(svc.tools || {})),
+                  live: e && e.name === svc.name ? e.live : null };
+  }
+  return S.mcpEdit;
+}
+
+function toolRows(e, m) {
+  const live = e.live && e.live.tools ? Object.fromEntries(e.live.tools.map(t => [t.name, t])) : null;
+  const names = new Set([...Object.keys(e.tools), ...(live ? Object.keys(live) : [])]);
+  if (!names.size) return `<p class="shelp">No tools approved yet. Inspect the service to list them.</p>`;
+  return [...names].sort().map(name => {
+    const t = e.tools[name];
+    const l = live && live[name];
+    const drift = t && l && t.sha256 !== l.sha256;
+    const status = !t ? '<span class="sbadge">New — not approved</span>'
+      : drift ? '<span class="sbadge warn">Changed since approved — withheld until you approve it again</span>'
+      : live && !l ? '<span class="sbadge warn">No longer offered</span>' : '';
+    const desc = (l && l.description) || (t && t.description) || '';
+    const id = `mcp-t-${name.replace(/[^A-Za-z0-9_-]/g, '_')}`;
+    return `<div class="frow mcptool">` +
+      `<label class="cb" for="${id}"><input type="checkbox" id="${id}" data-mcptool="${esc(name)}"` +
+      `${t && t.enabled !== false && !drift ? ' checked' : ''}${!l && !t ? ' disabled' : ''}> ` +
+      `<code>${esc(name)}</code></label>` +
+      `<select data-mcpeffect="${esc(name)}" aria-label="what ${esc(name)} does">` +
+      ['read', 'write'].map(v => `<option value="${v}"${((t && t.effect) ||
+        (l && l.annotations && l.annotations.readOnlyHint ? 'read' : 'write')) === v ? ' selected' : ''}>` +
+        `${v === 'read' ? 'Reads' : 'Writes'}</option>`).join('') + `</select>` +
+      `<span class="shelp">${status} ${desc ? `The service says: “${esc(desc.slice(0, 200))}”` : ''}</span></div>`;
+  }).join('') +
+    `<p class="shelp">A read-only role (Reviewer, Planning, Brain) is given only tools marked Reads. ` +
+    `The service's own descriptions are shown to agents as data, never as instructions.</p>`;
+}
+
+function serviceDetail(svc, m) {
+  const e = editFor(svc);
+  const kind = (svc.auth || {}).kind || 'none';
+  const st = ((m.gateway || {}).services || {})[svc.name] || {};
+  const removeArmed = S.mcpArmed === `remove:${svc.name}`;
+  const saveArmed = S.mcpArmed === `save:${svc.name}`;
+  return `<div class="panel mcpdetail s-edit" data-mcpdetail="${esc(svc.name)}">` +
+    `<div class="fgrid">` +
+    `<div class="frow"><label for="mcp-desc">Description</label>` +
+    `<input id="mcp-desc" maxlength="200" value="${esc(e.description)}"></div>` +
+    `<div class="frow"><label for="mcp-usage">Usage — told to every agent that is given it</label>` +
+    `<textarea id="mcp-usage" rows="3" maxlength="2000">${esc(e.usage)}</textarea></div>` +
+    `<fieldset class="frow"><legend>Visible to</legend>` +
+    m.roles.map(r => `<label class="cb"><input type="checkbox" data-mcprole="${esc(r.id)}"` +
+      `${e.roles.includes(r.id) ? ' checked' : ''}> ${esc(r.label)}` +
+      `${r.readOnly ? ' <span class="shelp">(reads only)</span>' : ''}</label>`).join(' ') +
+    `</fieldset></div>` +
+    `<h3>Tools</h3>${toolRows(e, m)}` +
+    `<div class="acts">` +
+    `<button class="sb" data-mcpact="inspect" data-mcpname="${esc(svc.name)}">Inspect tools</button>` +
+    (kind === 'oauth' ? `<button class="sb" data-mcpact="signin" data-mcpname="${esc(svc.name)}">` +
+      `${st.signedIn ? 'Sign in again' : 'Sign in'}</button>` +
+      (st.signedIn ? `<button class="sb link" data-mcpact="signout" data-mcpname="${esc(svc.name)}">Sign out</button>` : '')
+      : '') +
+    `<button class="sb primary${saveArmed ? ' armed' : ''}" data-mcpact="save" data-mcpname="${esc(svc.name)}">` +
+    `${saveArmed ? 'Confirm: save' : 'Save changes'}</button>` +
+    `<button class="sb danger${removeArmed ? ' armed' : ''}" data-mcpact="remove" data-mcpname="${esc(svc.name)}">` +
+    `${removeArmed ? 'Confirm: remove and forget its credential' : 'Remove'}</button></div>` +
+    `<p class="shelp">Saving changes the next launch; a run already under way keeps what it was given.</p>` +
+    `</div>`;
+}
+
+/* ── + Add ─────────────────────────────────────────────────────────── */
+function addPanel(m) {
+  const a = S.mcpAdd;
+  if (!a) return '';
+  const d = a.discover;
+  const step1 = `<div class="fgrid">` +
+    `<div class="frow"><label for="mcp-add-name">Name</label>` +
+    `<input id="mcp-add-name" maxlength="48" placeholder="github" value="${esc(a.name || '')}"` +
+    `${d ? ' disabled' : ''}><span class="shelp">Lower-case letters, digits, - and _. ` +
+    `Agents see it in tool names.</span></div>` +
+    `<div class="frow"><label for="mcp-add-url">Service URL</label>` +
+    `<input id="mcp-add-url" type="url" placeholder="https://example.com/mcp" value="${esc(a.url || '')}"` +
+    `${d ? ' disabled' : ''}></div></div>`;
+  let body = step1;
+  if (!d) {
+    body += `<div class="acts"><button class="sb primary" data-mcpact="discover">Discover</button>` +
+      `<button class="sb link" data-mcpact="cancel-add">Cancel</button></div>` +
+      `<p class="shelp">Discovery asks the service what authentication it needs. Nothing is saved.</p>`;
+  } else if (!d.ok) {
+    body += `<p class="bad" role="alert">${esc(d.why || 'discovery failed')}</p>` +
+      `<div class="acts"><button class="sb" data-mcpact="rediscover">Change the URL</button></div>`;
+  } else {
+    const words = d.auth === 'oauth'
+      ? `This service uses OAuth 2.1 via <b>${esc(d.issuer)}</b>` +
+        ` (scopes: ${esc((d.scopes || []).join(' ') || 'none named')}; client ` +
+        `${d.registration === 'dynamic' ? 'registered automatically' : d.registration === 'metadata-document'
+          ? 'identified by a metadata document' : 'must be pre-registered'}). ` +
+        `Bench will open its sign-in page.`
+      : d.auth === 'header' ? 'This service wants a credential and publishes no OAuth metadata: it most likely takes an API key.'
+      : 'This service answered without a credential.';
+    body += `<p class="lead" role="status">${words}</p>`;
+    if (d.auth === 'header') {
+      body += `<div class="fgrid"><div class="frow"><label for="mcp-add-header">Header</label>` +
+        `<input id="mcp-add-header" value="${esc(a.header || 'Authorization')}"></div>` +
+        `<div class="frow"><label for="mcp-add-prefix">Prefix</label><select id="mcp-add-prefix">` +
+        ['Bearer', '', 'Token', 'Key', 'ApiKey'].map(p => `<option value="${p}"${(a.prefix ?? 'Bearer') === p ? ' selected' : ''}>` +
+          `${p || '(none)'}</option>`).join('') + `</select></div>` +
+        `<div class="frow"><label for="mcp-add-key">API key</label>` +
+        `<input id="mcp-add-key" type="password" autocomplete="off">` +
+        `<span class="shelp">Sent once to the gateway's token store; it is not written anywhere else.</span></div></div>`;
+    }
+    body += `<div class="acts"><button class="sb primary" data-mcpact="add-save">` +
+      `${d.auth === 'oauth' ? 'Save and sign in' : 'Save and list its tools'}</button>` +
+      `<button class="sb link" data-mcpact="cancel-add">Cancel</button></div>` +
+      `<p class="shelp">The service is saved disabled and visible to no role. After signing in you ` +
+      `review its tools and choose who may use it.</p>`;
+  }
+  return spanel('Add an MCP service', '', `<div class="s-edit">${body}</div>`, 'mcpadd');
+}
+
+function callbackPanel() {
+  const c = S.mcpCallbackResult;
+  if (!c) return '';
+  return `<div class="panel" role="status"><p class="lead ${c.ok ? '' : 'bad'}">${esc(c.text)}</p></div>`;
+}
+
+function settingsMcp() {
+  if (!S.mcp && !S.mcpFetching) fetchMcp();
+  if (S.mcpCallback && !S.mcpCallbackBusy) completeCallback();
+  const m = S.mcp;
+  if (!m) return `<div class="panel"><p>${esc(S.mcpError || 'Reading the MCP services…')}</p></div>`;
+  const problems = (m.problems || []).map(p =>
+    `<p class="bad">${esc(p.field ? p.field + ': ' : '')}${esc(p.why)}</p>`).join('');
+  const list = (m.services || []).length
+    ? m.services.map(svc => serviceRow(svc, m)).join('')
+    : `<p>No MCP services yet. Agents are given none, and the operator's own MCP ` +
+      `configuration never reaches them.</p>`;
+  return callbackPanel() + gatewayPanel(m) + addPanel(m) +
+    spanel('Services', `<button class="sb primary" data-mcpact="add" aria-label="add an MCP service">` +
+      `+ Add service</button>`, problems + list +
+      sref('How roles map to agents', `<ul>` + m.roles.map(r =>
+        `<li><b>${esc(r.label)}</b> — ${esc(r.intents.join(', '))}` +
+        `${r.readOnly ? ' (reads only: tools marked Writes are never given)' : ''}</li>`).join('') +
+        `</ul><p>Every agent given a service is told, in one common block of its prompt, which ` +
+        `services and tools it may use and how; the same block for every harness.</p>`));
+}
+
+/* ── acts ──────────────────────────────────────────────────────────── */
+function arm(key) {
+  if (S.mcpArmed === key) { S.mcpArmed = null; return true; }
+  S.mcpArmed = key;
+  rerender();
+  return false;
+}
+
+async function signIn(name) {
+  const r = await call('oauth/begin', { name });
+  const begun = r.data.begin || {};
+  if (!r.ok || !begun.ok) {
+    toast(begun.why || r.data.error || 'sign-in could not start', true);
+    return;
+  }
+  if (begun.signedIn) { toast(`${name}: already signed in`); fetchMcp(); return; }
+  // the authorization page opens in a new tab; it returns to
+  // /settings/mcp/callback, whose page finishes the sign-in
+  window.open(begun.authorizationUrl, '_blank', 'noopener');
+  toast(`${name}: finish signing in on the page that opened`);
+}
+
+async function completeCallback() {
+  const c = S.mcpCallback;
+  S.mcpCallbackBusy = true;
+  S.mcpCallback = null;
+  if (c.error) {
+    S.mcpCallbackResult = { ok: false, text: `Sign-in was not completed: ${c.description || c.error}` };
+  } else if (!c.code || !c.state) {
+    S.mcpCallbackResult = { ok: false, text: 'This sign-in answer carries no code — start the sign-in again.' };
+  } else {
+    const r = await call('oauth/complete', { code: c.code, state: c.state, iss: c.iss || undefined });
+    const done = r.data.complete || {};
+    S.mcpCallbackResult = done.ok
+      ? { ok: true, text: `Signed in to ${done.service}. Its tokens are in the gateway's token store.` }
+      : { ok: false, text: `Sign-in failed: ${done.why || r.data.error || 'the gateway did not finish it'}` };
+    // the sign-in page returns here, often in a tab of its own: open the
+    // service and list its tools, which is the next step whichever tab
+    // this is
+    if (done.ok) {
+      S.mcpOpen = done.service;
+      S.mcpAdd = null;
+      S.mcpEdit = null;
+      await fetchMcp();
+      await inspect(done.service);
+    }
+  }
+  S.mcpCallbackBusy = false;
+  fetchMcp();
+}
+
+async function inspect(name) {
+  const r = await call('tools', { name });
+  const found = r.data.tools || {};
+  if (!r.ok) { toast(found.error || r.data.error || 'the tools could not be listed', true); return; }
+  const svc = (S.mcp.services || []).find(s => s.name === name);
+  if (svc) {
+    const e = editFor(svc);
+    e.live = found;
+    if (!e.usage && found.instructions) e.usage = String(found.instructions).slice(0, 2000);
+  }
+  S.mcpOpen = name;
+  rerender();
+}
+
+function readEdit(name) {
+  const e = S.mcpEdit;
+  const root = document.querySelector(`[data-mcpdetail="${CSS.escape(name)}"]`);
+  if (!e || !root) return null;
+  e.description = root.querySelector('#mcp-desc').value;
+  e.usage = root.querySelector('#mcp-usage').value;
+  e.roles = [...root.querySelectorAll('[data-mcprole]')].filter(x => x.checked).map(x => x.dataset.mcprole);
+  const live = e.live && e.live.tools ? Object.fromEntries(e.live.tools.map(t => [t.name, t])) : {};
+  const tools = {};
+  root.querySelectorAll('[data-mcptool]').forEach(box => {
+    const t = box.dataset.mcptool;
+    const effect = root.querySelector(`[data-mcpeffect="${CSS.escape(t)}"]`).value;
+    const approved = e.tools[t], l = live[t];
+    if (!box.checked && !approved) return;
+    // ticking a tool approves the definition listed now
+    const sha = box.checked && l ? l.sha256 : approved && approved.sha256;
+    if (!sha) return;
+    tools[t] = { effect, enabled: box.checked, sha256: sha,
+                 description: (l && l.description) || (approved && approved.description) || '' };
+  });
+  e.tools = tools;
+  e.dirty = true;
+  return e;
+}
+
+async function save(name, extra) {
+  const svc = (S.mcp.services || []).find(s => s.name === name);
+  const e = readEdit(name) || editFor(svc);
+  const r = await call('save', { expected: S.mcp.revision, ...svc, description: e.description,
+                                 usage: e.usage, roles: e.roles, tools: e.tools, ...(extra || {}) });
+  if (!r.ok) { toast(r.data.error || 'not saved', true); if (r.data.conflict) fetchMcp(); return false; }
+  toast(`${name} saved — it applies to the next launch`);
+  S.mcpEdit = null;
+  await fetchMcp();
+  return true;
+}
+
+async function act(btn) {
+  const what = btn.dataset.mcpact, name = btn.dataset.mcpname;
+  if (what === 'add') { S.mcpAdd = { }; S.mcpArmed = null; rerender(); $('#mcp-add-name')?.focus(); return; }
+  if (what === 'cancel-add') { S.mcpAdd = null; rerender(); return; }
+  if (what === 'rediscover') { S.mcpAdd.discover = null; rerender(); return; }
+  if (what === 'open') {
+    S.mcpOpen = S.mcpOpen === name ? null : name; S.mcpEdit = null; rerender(); return;
+  }
+  if (what === 'install') {
+    if (!arm('install')) return;
+    toast('installing the gateway runtime — this downloads packages and can take a minute');
+    const r = await call('install-runtime', { approve: true });
+    toast(r.ok ? 'gateway runtime installed' : (r.data.install || {}).why || r.data.error || 'install failed', !r.ok);
+    fetchMcp();
+    return;
+  }
+  if (what === 'unlock') {
+    const r = await call('unlock', { passphrase: $('#mcp-pass').value });
+    toast(r.ok ? 'token store unlocked' : 'the passphrase did not open the token store', !r.ok);
+    fetchMcp();
+    return;
+  }
+  if (what === 'discover') {
+    const a = S.mcpAdd;
+    a.name = $('#mcp-add-name').value.trim();
+    a.url = $('#mcp-add-url').value.trim();
+    if (!/^[a-z0-9][a-z0-9_-]{0,47}$/.test(a.name)) { toast('name: lower-case letters, digits, - and _', true); return; }
+    if ((S.mcp.services || []).some(s => s.name === a.name)) { toast(`a service is already named ${a.name}`, true); return; }
+    btn.disabled = true;
+    const r = await call('discover', { url: a.url });
+    a.discover = r.data.discover || { ok: false, why: r.data.error || 'discovery failed' };
+    rerender();
+    return;
+  }
+  if (what === 'add-save') {
+    const a = S.mcpAdd, d = a.discover;
+    const auth = d.auth === 'oauth'
+      ? { kind: 'oauth', scopes: d.scopes || [], issuer: d.issuer, tokenEndpoint: d.tokenEndpoint,
+          resource: d.resource, registration: d.registration }
+      : d.auth === 'header' ? { kind: 'header', header: $('#mcp-add-header').value.trim() || 'Authorization',
+                                prefix: $('#mcp-add-prefix').value }
+      : { kind: 'none' };
+    const apiKey = d.auth === 'header' ? $('#mcp-add-key').value : undefined;
+    const r = await call('save', { expected: S.mcp.revision, name: a.name, url: a.url, transport: 'http',
+                                   auth, enabled: false, roles: [], tools: {}, apiKey });
+    if (!r.ok) { toast(r.data.error || 'not saved', true); return; }
+    await fetchMcp();
+    if (auth.kind === 'oauth') { await signIn(a.name); return; }
+    S.mcpAdd = null;
+    await inspect(a.name);
+    return;
+  }
+  if (what === 'signin') { await signIn(name); return; }
+  if (what === 'signout') {
+    const r = await call('signout', { name });
+    toast(r.ok ? `${name}: signed out — its tokens were removed` : 'sign-out failed', !r.ok);
+    fetchMcp();
+    return;
+  }
+  if (what === 'inspect') { readEdit(name); await inspect(name); return; }
+  if (what === 'save') {
+    readEdit(name);
+    if (!arm(`save:${name}`)) return;
+    await save(name);
+    return;
+  }
+  if (what === 'enable') {
+    if (!arm(`enable:${name}`)) return;
+    const svc = (S.mcp.services || []).find(s => s.name === name);
+    const r = await call('enable', { name, enabled: !svc.enabled, expected: S.mcp.revision });
+    toast(r.ok ? `${name} ${svc.enabled ? 'disabled' : 'enabled'} — from the next launch` : r.data.error || 'not changed', !r.ok);
+    fetchMcp();
+    return;
+  }
+  if (what === 'remove') {
+    if (!arm(`remove:${name}`)) return;
+    const r = await call('remove', { name, expected: S.mcp.revision });
+    toast(r.ok ? `${name} removed, with its stored credential` : r.data.error || 'not removed', !r.ok);
+    S.mcpOpen = null; S.mcpEdit = null;
+    fetchMcp();
+  }
+}
+
+function wireMcp(render) {
+  S.mcpRender = render;
+  const body = $('#sbody');
+  body.querySelectorAll('[data-mcpact]').forEach(btn =>
+    btn.addEventListener('click', () => act(btn)));
+  // an edit is read into the editor's copy as it is made, so a repaint
+  // (the stream, a refetch) never takes it back
+  body.querySelectorAll('[data-mcpdetail]').forEach(root => {
+    const keep = () => readEdit(root.dataset.mcpdetail);
+    root.addEventListener('input', keep);
+    root.addEventListener('change', keep);
+  });
+}
+
+export { fetchMcp, settingsMcp, wireMcp };

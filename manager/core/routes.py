@@ -18,6 +18,7 @@ reads it with `ast`, so every entry is a literal `Route(...)` call.
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 import time
@@ -59,6 +60,8 @@ import gatepolicy
 import gates
 import changes
 import inputs
+import mcppolicy
+import mcpservice
 import operations
 import orchestrator
 import phases
@@ -528,6 +531,10 @@ def ui_path(path: str) -> bool:
     # the card by number or stem, the review by its rv-/rl- identity
     if len(parts) == 5 and parts[1] == "brain" and parts[2] == "r":
         return bool(UI_ID_RE.match(parts[3]) and brainreviews.REVIEW_ID_RE.match(parts[4]))
+    # the OAuth redirect lands on the page (Settings → MCP services), whose
+    # script posts the code to the board; this GET itself writes nothing
+    if parts == ["", "settings", "mcp", "callback"]:
+        return True
     if len(parts) == 2:
         return parts[1] in UI_PATHS
     if len(parts) != 3 or parts[1] not in UI_ITEM_PREFIXES:
@@ -2423,6 +2430,177 @@ def post_settings(req) -> None:
         req.reply(200, {"applied": result})
 
 
+def get_mcp(req) -> None:
+    # Settings → MCP services: the registry as validated, the roles, and
+    # the gateway's own reading (runtime, process, token store, each
+    # service's sign-in state). The gateway is bench's own loopback
+    # process; nothing upstream is asked and nothing is written.
+    registry = mcppolicy.read()
+    req.reply(200, {"mcp": {**mcppolicy.public(registry),
+                            "gateway": mcpservice.status(force=True),
+                            "callbackPath": "/settings/mcp/callback"}})
+
+
+def get_mcp_calls(req) -> None:
+    # One run's MCP calls as the gateway recorded them: scrubbed and
+    # bounded at the source, read here as they are.
+    agent = _q(req, "agent")
+    if not re.match(r"^[A-Za-z0-9._-]{1,128}$", agent or ""):
+        req.reply(400, {"error": "name a run"})
+        return
+    path = mcpservice.root() / "calls" / f"{agent}.jsonl"
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()[-200:]
+    except OSError:
+        lines = []
+    calls = []
+    for line in lines:
+        try:
+            calls.append(json.loads(line))
+        except ValueError:
+            continue
+    req.reply(200, {"agent": agent, "calls": calls})
+
+
+def _mcp_entry(body: dict, current: dict | None) -> dict:
+    """A service as the page sent it, made into a registry entry. The API
+    key, if any, is not part of it: it goes to the gateway's token store."""
+    auth = body.get("auth") if isinstance(body.get("auth"), dict) else {"kind": "none"}
+    keep = {k: auth[k] for k in ("kind", "scopes", "issuer", "tokenEndpoint",
+                                 "resource", "registration", "header", "prefix")
+            if k in auth}
+    entry = {"name": str(body.get("name", "")), "url": str(body.get("url", "")),
+             "transport": str(body.get("transport") or "http"), "auth": keep,
+             "description": mcppolicy.clean(body.get("description", ""), 200),
+             "usage": mcppolicy.clean(body.get("usage", ""), 2000),
+             "enabled": bool(body.get("enabled", False)),
+             "roles": [r for r in body.get("roles") or [] if r in mcppolicy.ROLES],
+             "tools": {}}
+    tools = body.get("tools") if isinstance(body.get("tools"), dict) else \
+        (current or {}).get("tools") or {}
+    for name, item in tools.items():
+        if isinstance(item, dict):
+            entry["tools"][str(name)] = {
+                "effect": item.get("effect"), "enabled": bool(item.get("enabled", True)),
+                "sha256": str(item.get("sha256", "")),
+                "description": mcppolicy.clean(item.get("description", ""), 200)}
+    return entry
+
+
+def _mcp_origin(req) -> str:
+    origin = req.headers.get("Origin") or ""
+    if re.match(r"^https?://[A-Za-z0-9.\[\]:-]+$", origin):
+        return origin
+    return f"http://127.0.0.1:{state.serve_port}"
+
+
+def post_mcp(req) -> None:
+    # Settings → MCP services (policy door). Every write is the registry's
+    # (`mcppolicy`, held to the revision the page read) or the gateway's
+    # (credentials, which never pass through a file the board writes).
+    body = req.body
+    action = req.path.rsplit("/api/mcp/", 1)[-1]
+    actor = taskfiles.actor_name() or ""
+    name = str(body.get("name", ""))
+
+    def gateway_ready():
+        started = mcpservice.ensure()
+        if not started.get("ok"):
+            req.reply(409, {"error": started.get("why") or "the MCP gateway is not running",
+                            "code": started.get("state") or "gateway-down"})
+            return False
+        return True
+
+    def changed(summary):
+        mcpservice.write_config()
+        state.record_board_event({"kind": "other", "actor": "you",
+                                  "summary": f"settings: MCP {summary}"})
+        state.broadcast({"type": "board"})
+
+    try:
+        if action == "install-runtime":
+            if body.get("approve") is not True:
+                req.reply(400, {"error": "installing downloads packages from PyPI: "
+                                         "send approve: true"})
+                return
+            result = mcpservice.install()
+            if result.get("ok"):
+                mcpservice.ensure()
+            req.reply(200 if result.get("ok") else 409, {"install": result})
+        elif action == "discover":
+            if gateway_ready():
+                code, found = mcpservice.control("POST", "discover",
+                                                 {"url": str(body.get("url", ""))}, timeout=40)
+                req.reply(200 if code == 200 else 409, {"discover": found})
+        elif action == "save":
+            current = mcppolicy.service(name)
+            entry = _mcp_entry(body, current)
+            problems = mcppolicy.validate_service(entry)
+            if problems:
+                req.reply(400, {"error": problems[0]["why"], "problems": problems})
+                return
+            result = mcppolicy.save(entry, str(body.get("expected", "")), actor)
+            changed(f"service {name} saved")
+            key = body.get("apiKey")
+            if isinstance(key, str) and key.strip() and entry["auth"].get("kind") == "header":
+                if gateway_ready():
+                    code, stored = mcpservice.control("POST", f"secret/{name}",
+                                                      {"apiKey": key.strip()})
+                    result["credential"] = code == 200
+                    if code != 200:
+                        result["credentialWhy"] = stored.get("error")
+                else:
+                    return
+            req.reply(200, {"saved": result})
+        elif action == "enable":
+            result = mcppolicy.set_enabled(name, bool(body.get("enabled")),
+                                           str(body.get("expected", "")), actor)
+            changed(f"service {name} {'enabled' if body.get('enabled') else 'disabled'}")
+            req.reply(200, {"saved": result})
+        elif action == "remove":
+            result = mcppolicy.remove(name, str(body.get("expected", "")), actor)
+            mcpservice.control("POST", "oauth/forget", {"service": name})
+            mcpservice.control("DELETE", f"secret/{name}")
+            changed(f"service {name} removed, with its stored credential")
+            req.reply(200, {"saved": result})
+        elif action == "signout":
+            code, found = mcpservice.control("POST", "oauth/forget", {"service": name})
+            req.reply(200 if code == 200 else 409, {"signout": found})
+        elif action == "oauth/begin":
+            if mcppolicy.service(name) is None:
+                req.reply(404, {"error": f"no service '{name}' — save it first"})
+                return
+            if gateway_ready():
+                mcpservice.write_config()
+                redirect = _mcp_origin(req) + "/settings/mcp/callback"
+                code, found = mcpservice.control("POST", "oauth/begin",
+                                                 {"service": name, "redirectUri": redirect},
+                                                 timeout=45)
+                req.reply(200 if code == 200 else 409, {"begin": found})
+        elif action == "oauth/complete":
+            if gateway_ready():
+                code, found = mcpservice.control(
+                    "POST", "oauth/complete",
+                    {"state": str(body.get("state", "")), "code": str(body.get("code", "")),
+                     **({"iss": body["iss"]} if isinstance(body.get("iss"), str) else {})},
+                    timeout=45)
+                req.reply(200 if code == 200 else 409, {"complete": found})
+        elif action == "tools":
+            if gateway_ready():
+                mcpservice.write_config()
+                code, found = mcpservice.control("GET", f"tools/{name}", timeout=40)
+                req.reply(200 if code == 200 else 409, {"tools": found})
+        elif action == "unlock":
+            if gateway_ready():
+                code, found = mcpservice.control("POST", "unlock",
+                                                 {"passphrase": str(body.get("passphrase", ""))})
+                req.reply(200 if code == 200 else 409, {"unlock": found})
+        else:
+            req.reply(404, {"error": "no such MCP action"})
+    except mcppolicy.Conflict as exc:
+        req.reply(409, {"error": str(exc), "conflict": True, "current": exc.current})
+
+
 def post_settings_agents(req) -> None:
     # Settings → Agents (task 77): the same door as the policy
     # editor, the read-only steps included. The payload names
@@ -2969,6 +3147,18 @@ ROUTES = (
           post_settings_agents),
     Route("POST", "/api/settings/agents/apply", "policy-mutation",
           post_settings_agents),
+    Route("GET", "/api/mcp", "read", get_mcp),
+    Route("GET", "/api/mcp/calls", "read", get_mcp_calls),
+    Route("POST", "/api/mcp/install-runtime", "policy-mutation", post_mcp),
+    Route("POST", "/api/mcp/discover", "policy-mutation", post_mcp),
+    Route("POST", "/api/mcp/save", "policy-mutation", post_mcp),
+    Route("POST", "/api/mcp/enable", "policy-mutation", post_mcp),
+    Route("POST", "/api/mcp/remove", "policy-mutation", post_mcp),
+    Route("POST", "/api/mcp/signout", "policy-mutation", post_mcp),
+    Route("POST", "/api/mcp/oauth/begin", "policy-mutation", post_mcp),
+    Route("POST", "/api/mcp/oauth/complete", "policy-mutation", post_mcp),
+    Route("POST", "/api/mcp/tools", "policy-mutation", post_mcp),
+    Route("POST", "/api/mcp/unlock", "policy-mutation", post_mcp),
     Route("POST", "/api/brain/create", "browser-mutation", post_brain_write),
     Route("POST", "/api/brain/edit", "browser-mutation", post_brain_write),
     Route("POST", "/api/brain/classify", "browser-mutation", post_brain_write),

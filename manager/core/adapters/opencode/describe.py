@@ -34,7 +34,15 @@ def described() -> dict:
         os.environ.get("AGENT_COMMANDS", ""))
     profile = permission_config.load_profile(os.environ.get("AGENT_PROFILE"))
     model = os.environ.get("AGENT_MODEL", "").strip()
-    config = permission_config.build_config(mode, commands, model, profile)
+    refused = None
+    try:
+        mcp = permission_config.mcp_grant(os.environ.get("AGENT_MCP"))
+    except permission_config.McpRefused as exc:
+        mcp, refused = [], str(exc)
+    # the run's token is never described: a placeholder stands in for it
+    config = permission_config.build_config(mode, commands, model, profile,
+                                            os.environ.get("AGENT_PROGRESS"),
+                                            mcp, "«run token»")
 
     bash = (config.get("permission") or {}).get("bash") or {}
     try:
@@ -62,6 +70,10 @@ def described() -> dict:
         # this adapter's own half, shown rather than interpreted
         "config": config,
         "configVia": "OPENCODE_CONFIG",
+        # the MCP gateway endpoints granted; opencode is not held to them
+        # (mcp-isolation is unsupported), so `strict` is false
+        "mcp": {"strict": False, "servers": [s["name"] for s in mcp]},
+        "refused": refused,
     }
 
 

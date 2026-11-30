@@ -63,7 +63,10 @@ import githost
 # Placeholders every launch fills from `config.prompt_fields` and the
 # progress block — available to all four templates.
 _COMMON = ("task_path", "guidance", "guidance_read_only", "progress",
-           "context", "verification", "filename", "body")
+           "context", "verification", "filename", "body", "mcp")
+# `mcp` is offered to every launch template and required by none: a local
+# override written before it keeps launching, and is handed the MCP
+# manifest inside `{context}` instead (agents.prompt_mcp).
 
 # The needs the shared reasoning template frames, each composed with its
 # own guidance template. They are `reasoning.NEEDS`; a test holds the two
@@ -283,6 +286,8 @@ DESCRIBE = {
     "guidance_read_only": "where the workflow brief is, read-only flavour",
     "context": "the pinned approved inputs, by path and hash",
     "verification": "the named checks this run may ask bench for",
+    "mcp": "the MCP services this run may use through bench's gateway — "
+           "their description, usage and tools. Empty when none is granted",
     "acceptance": "the card's criteria by revision, and the ACCEPTANCE "
                   "RESULTS block bench reads back from the run's report",
     "progress": "how this run reports progress, when it has a channel",
@@ -342,6 +347,7 @@ def sample_fields() -> dict[str, str]:
         "guidance_read_only": config.prompt_guidance(checks=False),
         "context": "(sample: pinned approved inputs would be listed here)",
         "verification": "(sample: the named checks this run may ask for)",
+        "mcp": "(sample: the MCP services, tools and usage this run may use)",
         "acceptance": "(sample: the card's criteria by revision, and how to "
                       "report a result for each)",
         "progress": "(sample: the progress-reporting instructions)",

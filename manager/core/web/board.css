@@ -916,7 +916,8 @@
   .s-edit{display:flex;flex-direction:column;gap:14px}
   .s-edit .frow{display:flex;flex-direction:column;gap:6px;min-width:0}
   .s-edit label{font-size:13.5px;font-weight:500;color:var(--s-ink)}
-  .s-edit input[type=text],.s-edit input[type=number],.s-edit textarea,
+  .s-edit input[type=text],.s-edit input[type=number],.s-edit input[type=url],
+  .s-edit input[type=password],.s-edit input:not([type]),.s-edit textarea,
   .s-edit select{
     font:inherit;font-size:14px;color:var(--s-ink);background:var(--s-panel);
     border:1px solid var(--s-line-strong);border-radius:8px;padding:9px 11px;

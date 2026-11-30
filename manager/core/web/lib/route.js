@@ -139,6 +139,15 @@ function parseRoute(where) {
     }
     return { view: 'brain', invalid: 'entry', raw: decodeSegment(pathname) ?? pathname };
   }
+  // an OAuth sign-in returning to Settings → MCP services: the page posts
+  // the code to the board, and the address is corrected to the section so
+  // no code stays in the bar or in history
+  if (head === 'settings' && rest === 'mcp' && extra.length === 1 && extra[0] === 'callback') {
+    const pick = (k) => { const v = params.get(k); return v === null ? null : v.slice(0, 4096); };
+    return { view: 'settings', section: 'mcp', alias: true,
+             oauth: { code: pick('code'), state: pick('state'), iss: pick('iss'),
+                      error: pick('error'), description: pick('error_description') } };
+  }
   if (extra.length) return { view: 'board', invalid: 'path', raw: pathname };
   switch (head) {
     case 'board':

@@ -1,0 +1,339 @@
+"""The MCP gateway, run for real against fixture services.
+
+Skipped unless a gateway runtime exists: `BENCH_MCP_TEST_PYTHON` naming its
+interpreter, or the one `board.py --mcp-install` builds under
+manager/local/state/mcp/runtime/. Nothing here installs anything.
+
+What it holds, end to end and over real HTTP:
+- discovery reads an OAuth service's protected-resource and
+  authorization-server metadata, and stores nothing;
+- sign-in runs dynamic registration and PKCE, and the tokens land in the
+  token store and nowhere else; renewal refreshes them before expiry;
+- an agent's token sees only its granted tools, an ungranted call is
+  refused and recorded, a revoked or wrong token gets 401, a foreign Host
+  421; a drifted definition is withheld and refused;
+- a static API key is held by the gateway, not the agent;
+- the encrypted-file store refuses without its passphrase and keeps no
+  token in plaintext; with no keystore, keyring is refused by name.
+
+Run with: python3 -m unittest discover -s tests
+"""
+
+import hashlib
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+GATEWAY = REPO / "manager" / "core" / "mcpgateway" / "gateway.py"
+SERVERS = REPO / "tests" / "fixtures" / "mcp" / "servers.py"
+REDIRECT = "http://127.0.0.1:26071/settings/mcp/callback"
+ADMIN = "admin-for-tests"
+
+
+def _runtime() -> str | None:
+    named = os.environ.get("BENCH_MCP_TEST_PYTHON")
+    if named and Path(named).is_file():
+        return named
+    built = REPO / "manager" / "local" / "state" / "mcp" / "runtime" / "bin" / "python"
+    return str(built) if built.is_file() else None
+
+
+PYTHON = _runtime()
+
+AGENT = r'''
+import asyncio, json, sys
+from mcp.client.client import Client
+from mcp.client.streamable_http import streamable_http_client, create_mcp_http_client
+async def main(url, token, calls):
+    c = Client(streamable_http_client(url, http_client=create_mcp_http_client(
+        headers={"Authorization": f"Bearer {token}"})))
+    out = {}
+    async with c:
+        out["tools"] = sorted(t.name for t in (await c.list_tools()).tools)
+        for name, args in calls:
+            r = await c.call_tool(name, args)
+            out[name] = {"error": bool(r.is_error), "text": r.content[0].text}
+    print(json.dumps(out))
+asyncio.run(main(sys.argv[1], sys.argv[2], json.loads(sys.argv[3])))
+'''
+
+
+def _port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _wait(port: int, seconds: float = 20) -> None:
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        with socket.socket() as s:
+            if s.connect_ex(("127.0.0.1", port)) == 0:
+                return
+        time.sleep(0.1)
+    raise RuntimeError(f"nothing listened on {port}")
+
+
+@unittest.skipUnless(PYTHON, "no gateway runtime (set BENCH_MCP_TEST_PYTHON)")
+class Gateway(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.state = Path(self._tmp.name) / "mcp"
+        (self.state / "grants").mkdir(parents=True)
+        (self.state / "admin.token").write_text(ADMIN)
+        self.services = {}
+        self._logs = []
+
+    def spawn(self, argv, env=None) -> subprocess.Popen:
+        log = open(Path(self._tmp.name) / f"proc-{len(self._logs)}.log", "wb")
+        self._logs.append(log)
+        self.addCleanup(log.close)
+        proc = subprocess.Popen([PYTHON, "-I", *argv], stdout=subprocess.DEVNULL,
+                                stderr=log, env=env)
+        self.addCleanup(self._stop, proc)
+        return proc
+
+    @staticmethod
+    def _stop(proc):
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+    def service(self, name, kind, lifetime=3600, auth=None) -> int:
+        port = _port()
+        self.spawn([str(SERVERS), kind, str(port), str(lifetime)])
+        _wait(port)
+        base = f"http://127.0.0.1:{port}"
+        self.services[name] = {"url": f"{base}/mcp", "transport": "http",
+                               "enabled": True, "auth": auth or {"kind": "none"}}
+        if kind == "oauth":
+            self.services[name]["auth"] = {
+                "kind": "oauth", "scopes": ["notes"], "tokenEndpoint": f"{base}/token",
+                "resource": f"{base}/mcp"}
+        (self.state / "gateway.json").write_text(
+            json.dumps({"v": 1, "services": self.services}))
+        return port
+
+    def gateway(self, store="memory", passphrase=None) -> int:
+        self.gw_port = _port()
+        env = {k: v for k, v in os.environ.items() if not k.startswith("BENCH_MCP")}
+        if store == "memory":
+            env["BENCH_MCP_STORE"] = "memory-for-tests"
+            store = "keyring"
+        if passphrase is not None:
+            env["BENCH_MCP_PASSPHRASE"] = passphrase
+        self.spawn([str(GATEWAY), "--state", str(self.state), "--port",
+                    str(self.gw_port), "--store", store], env=env)
+        _wait(self.gw_port)
+        return self.gw_port
+
+    def control(self, path, body=None, method=None):
+        url = f"http://127.0.0.1:{self.gw_port}/control/{path}"
+        data = json.dumps(body).encode() if body is not None else None
+        request = urllib.request.Request(url, data=data, method=method or (
+            "POST" if data is not None else "GET"), headers={
+            "Authorization": f"Bearer {ADMIN}", "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(request, timeout=60) as answer:
+                return answer.status, json.loads(answer.read())
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read() or b"{}")
+
+    def sign_in(self, name):
+        code, begun = self.control("oauth/begin", {"service": name, "redirectUri": REDIRECT})
+        self.assertEqual(code, 200, begun)
+        self.assertTrue(begun.get("ok"), begun)
+        # the "browser": the fixture approves at once and redirects
+        opener = urllib.request.build_opener(_NoRedirect)
+        try:
+            opener.open(begun["authorizationUrl"], timeout=20)
+            self.fail("expected a redirect")
+        except urllib.error.HTTPError as exc:
+            location = exc.headers["Location"]
+        self.assertTrue(location.startswith(REDIRECT), location)
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(location).query)
+        code, done = self.control("oauth/complete", {"state": query["state"][0],
+                                                     "code": query["code"][0]})
+        self.assertTrue(done.get("ok"), done)
+
+    def grant(self, token, tools: dict, *, expires=600, agent="card-7-1"):
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        path = self.state / "grants" / f"{digest}.json"
+        path.write_text(json.dumps({
+            "v": 1, "tokenHash": digest, "agent": agent, "intent": "work",
+            "expires": time.time() + expires,
+            "services": {svc: {"tools": t} for svc, t in tools.items()}}))
+        return path
+
+    def approved(self, name) -> dict:
+        code, listing = self.control(f"tools/{name}")
+        self.assertEqual(code, 200, listing)
+        return {t["name"]: t["sha256"] for t in listing["tools"]}
+
+    def agent(self, name, token, calls=()):
+        done = subprocess.run(
+            [PYTHON, "-I", "-c", AGENT, f"http://127.0.0.1:{self.gw_port}/r/{name}/mcp",
+             token, json.dumps(list(calls))], capture_output=True, text=True, timeout=120)
+        self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+        return json.loads(done.stdout)
+
+    def audit(self, agent="card-7-1"):
+        path = self.state / "calls" / f"{agent}.jsonl"
+        return [json.loads(l) for l in path.read_text().splitlines()] if path.exists() else []
+
+    # ── discovery and sign-in ────────────────────────────────────────
+    def test_oauth_discover_sign_in_and_renew(self):
+        port = self.service("notes", "oauth", lifetime=20)
+        self.gateway()
+        code, found = self.control("discover", {"url": f"http://127.0.0.1:{port}/mcp"})
+        self.assertEqual(found["auth"], "oauth", found)
+        self.assertEqual(found["registration"], "dynamic")
+        self.assertEqual(found["scopes"], ["notes"])
+        _, status = self.control("status")
+        self.assertFalse(status["services"]["notes"]["signedIn"], "discover stores nothing")
+
+        self.sign_in("notes")
+        _, status = self.control("status")
+        self.assertTrue(status["services"]["notes"]["signedIn"])
+        self.assertTrue(status["services"]["notes"]["canRenew"])
+
+        _, renewed = self.control("oauth/renew", {"service": "notes"})
+        self.assertTrue(renewed["ok"], renewed)
+        self.assertIsNotNone(renewed["lastRefresh"])
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/stats", timeout=10) as r:
+            self.assertEqual(r.read().decode(), "1")
+
+        tools = self.approved("notes")
+        self.grant("run-1", {"notes": {"get_note": tools["get_note"]}})
+        seen = self.agent("notes", "run-1", [["get_note", {"id": "1"}]])
+        self.assertEqual(seen["tools"], ["get_note"])
+        self.assertEqual(seen["get_note"], {"error": False, "text": "first note"})
+
+    def test_a_service_nobody_signed_in_to_says_so(self):
+        self.service("notes", "oauth")
+        self.gateway()
+        code, answer = self.control("tools/notes")
+        self.assertEqual((code, answer["code"]), (409, "sign-in-needed"), answer)
+
+    # ── what an agent's token can and cannot do ──────────────────────
+    def test_only_granted_tools_exist_and_everything_else_is_refused(self):
+        self.service("notes", "open")
+        self.gateway()
+        tools = self.approved("notes")
+        self.grant("run-1", {"notes": {"get_note": tools["get_note"]}})
+        seen = self.agent("notes", "run-1", [
+            ["get_note", {"id": "1"}],
+            ["add_note", {"id": "2", "text": "token=ghp_abcdefghijklmnop"}]])
+        self.assertEqual(seen["tools"], ["get_note"])
+        self.assertFalse(seen["get_note"]["error"])
+        self.assertTrue(seen["add_note"]["error"])
+        self.assertIn("not-granted", seen["add_note"]["text"])
+        refused = [e for e in self.audit() if e["outcome"] == "refused"]
+        self.assertEqual(refused[0]["code"], "not-granted")
+        log = (self.state / "calls" / "card-7-1.jsonl").read_text()
+        self.assertNotIn("ghp_abcdefghijklmnop", log)
+
+    def test_wrong_revoked_expired_token_and_foreign_host(self):
+        self.service("notes", "open")
+        self.gateway()
+        tools = self.approved("notes")
+        path = self.grant("run-1", {"notes": {"get_note": tools["get_note"]}})
+        self.grant("old", {"notes": {"get_note": tools["get_note"]}}, expires=-1)
+        url = f"http://127.0.0.1:{self.gw_port}/r/notes/mcp"
+
+        def status(token, host=None):
+            headers = {"Authorization": f"Bearer {token}",
+                       "Content-Type": "application/json",
+                       "Accept": "application/json, text/event-stream"}
+            if host:
+                headers["Host"] = host
+            request = urllib.request.Request(url, data=b"{}", headers=headers)
+            try:
+                with urllib.request.urlopen(request, timeout=20) as r:
+                    return r.status
+            except urllib.error.HTTPError as exc:
+                return exc.code
+
+        self.assertEqual(status("nope"), 401)
+        self.assertEqual(status("old"), 401)
+        self.assertEqual(status("run-1", host="evil.example"), 421)
+        self.assertNotIn(status("run-1"), (401, 403, 421))
+        path.unlink()                              # the run ended
+        self.assertEqual(status("run-1"), 401)
+        self.grant("other", {"elsewhere": {"x": "0" * 64}})
+        self.assertEqual(status("other"), 403)
+
+    def test_a_drifted_definition_is_withheld_and_refused(self):
+        port = self.service("notes", "open")
+        self.gateway()
+        tools = self.approved("notes")
+        self.grant("run-1", {"notes": {"get_note": tools["get_note"]}})
+        self.assertEqual(self.agent("notes", "run-1")["tools"], ["get_note"])
+        urllib.request.urlopen(urllib.request.Request(
+            f"http://127.0.0.1:{port}/flip", data=b"", method="POST"), timeout=10)
+        seen = self.agent("notes", "run-1", [["get_note", {"id": "1"}]])
+        self.assertEqual(seen["tools"], [])
+        self.assertIn("tool-changed", seen["get_note"]["text"])
+
+    def test_an_api_key_is_held_by_the_gateway(self):
+        self.service("notes", "key", auth={"kind": "header", "header": "X-Key"})
+        self.gateway()
+        code, answer = self.control("tools/notes")
+        self.assertEqual((code, answer["code"]), (409, "sign-in-needed"), answer)
+        code, stored = self.control("secret/notes", {"apiKey": "fixture-key"})
+        self.assertEqual(code, 200, stored)
+        tools = self.approved("notes")
+        self.grant("run-1", {"notes": {"get_note": tools["get_note"]}})
+        seen = self.agent("notes", "run-1", [["get_note", {"id": "1"}]])
+        self.assertEqual(seen["get_note"]["text"], "first note")
+
+    # ── the token store ──────────────────────────────────────────────
+    def test_encrypted_file_store_needs_its_passphrase_and_hides_tokens(self):
+        self.service("notes", "oauth")
+        self.gateway(store="encrypted-file")
+        _, health = self.control("health")
+        self.assertIn("passphrase", health["store"]["problem"])
+        code, _ = self.control("unlock", {"passphrase": "correct horse"})
+        self.assertEqual(code, 200)
+        self.sign_in("notes")
+        blob = (self.state / "tokens.enc").read_bytes()
+        self.assertEqual(oct((self.state / "tokens.enc").stat().st_mode & 0o777), oct(0o600))
+        self.assertNotIn(b"access_token", blob)
+        self.assertNotIn(b"refresh_token", blob)
+        code, refused = self.control("unlock", {"passphrase": "wrong"})
+        self.assertEqual(code, 409, refused)
+        self.assertIn("does not open", refused["store"]["problem"])
+
+    def test_no_keystore_is_refused_by_name(self):
+        # This container has no Secret Service: keyring resolves to its
+        # `fail` backend, and the store must refuse rather than fall back.
+        self.service("notes", "open")
+        env_store = "keyring"
+        self.gateway(store=env_store)
+        _, health = self.control("health")
+        problem = health["store"]["problem"] or ""
+        if not problem:
+            self.skipTest("this machine has a working OS keystore")
+        self.assertIn("encrypted-file", problem)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+if __name__ == "__main__":
+    unittest.main()

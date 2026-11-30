@@ -355,11 +355,16 @@ def handlers_calling_doors(table: Path) -> list[str]:
 
 
 def standalone_files(core: Path) -> list[Path]:
-    """Python the board runs as a separate program: the agent adapters
-    and the run shims. They must stay importable without core."""
+    """Python the board runs as a separate program: the agent adapters,
+    the run shims and the MCP gateway. They must stay importable without
+    core."""
     out = []
     candidates = [core / "bench-verify", core / "bench-progress"]
     candidates += sorted(p for p in (core / "adapters").rglob("*") if p.is_file())
+    # The MCP gateway runs in its own runtime (task: MCP services) and is
+    # handed nothing but files; it must never reach into core either.
+    if (core / "mcpgateway").is_dir():
+        candidates += sorted((core / "mcpgateway").rglob("*.py"))
     for path in candidates:
         if path.suffix == ".py":
             out.append(path)
@@ -975,6 +980,18 @@ ROUTES: dict[str, str] = {
     "POST /api/preview/validate": "policy-mutation",
     "POST /api/progress": "run-authenticated",
     "POST /api/settings/agents/apply": "policy-mutation",
+    "GET /api/mcp": "read",
+    "GET /api/mcp/calls": "read",
+    "POST /api/mcp/install-runtime": "policy-mutation",
+    "POST /api/mcp/discover": "policy-mutation",
+    "POST /api/mcp/save": "policy-mutation",
+    "POST /api/mcp/enable": "policy-mutation",
+    "POST /api/mcp/remove": "policy-mutation",
+    "POST /api/mcp/signout": "policy-mutation",
+    "POST /api/mcp/oauth/begin": "policy-mutation",
+    "POST /api/mcp/oauth/complete": "policy-mutation",
+    "POST /api/mcp/tools": "policy-mutation",
+    "POST /api/mcp/unlock": "policy-mutation",
     "POST /api/settings/agents/preview": "policy-mutation",
     "POST /api/settings/agents/render": "policy-mutation",
     "POST /api/settings/agents/validate": "policy-mutation",

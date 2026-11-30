@@ -54,6 +54,7 @@ import githost
 import gitrepo
 import handbook
 import inputs
+import mcpservice
 import operations
 import plans
 import profiles
@@ -465,6 +466,12 @@ def launch(mode: str, prompt: str, cwd: Path, agent_id: str, filename: str,
                  if mode in progress.INTENTS else None)
     if run_token:
         env["BOARD_RUN_TOKEN"] = run_token
+    # MCP services (Settings → MCP services): the gateway endpoints the
+    # adapter renders, and this run's own token. Absent when nothing is
+    # granted, so the adapter's environment is then what it always was.
+    env.pop("AGENT_MCP", None)
+    env.pop("BENCH_MCP_TOKEN", None)
+    env.update(mcpservice.issue(agent_id, manifest))
     model = selection["model"]["value"]
     if model:
         env["AGENT_MODEL"] = model
@@ -480,7 +487,9 @@ def launch(mode: str, prompt: str, cwd: Path, agent_id: str, filename: str,
     except OSError as exc:
         log_file.close()
         progress.close_run(agent_id, "failed")
+        mcpservice.revoke(agent_id)
         raise ValueError(f"could not launch adapter {adapter}: {exc}")
+    mcpservice.note_pid(agent_id, proc.pid)
     return proc, log_file, model
 
 
@@ -554,6 +563,10 @@ def _profiled(intent: str, filename: str, stage: str, *,
     # A PR review is told what moved since the card's implementation.
     handbook.attach(found, intent,
                     card=filename if intent == "review" and review is not None else None)
+    # MCP services this run's role may use (Settings → MCP services). A
+    # service that cannot be used now is left out with a note; visibility
+    # never refuses a launch.
+    mcpservice.attach(found, intent)
     found = profiles.require(found)
     profiles.pin(found)
     if information:
@@ -574,6 +587,20 @@ def _context_block(manifest: dict) -> str:
                                        results.prompt_block(
                                            manifest.get("demonstration")))
                      if part)
+
+
+def prompt_mcp(template: dict, manifest: dict, fields: dict) -> dict:
+    """The MCP manifest — the services, tools and usage this run may use —
+    in `{mcp}`, the same block for every harness. A local override written
+    before `{mcp}` existed gets it at the end of `{context}` instead, so no
+    run is granted a service it is not told about. Empty when nothing is
+    granted: the prompt is then byte for byte what it was."""
+    block = mcpservice.prompt_block(manifest)
+    fields["mcp"] = block
+    if block and "{mcp}" not in template["text"]:
+        context = fields.get("context") or ""
+        fields["context"] = f"{context}\n\n{block}" if context else block
+    return fields
 
 
 def _with_template(manifest: dict, template: dict) -> dict:
@@ -799,13 +826,13 @@ def start_agent(filename: str, stage: str, takeover: bool = False) -> dict:
     # and never this one.
     manifest = profiles.record(agent_id, _with_template(manifest, template))
 
-    prompt = templates.render("work.md", template["text"], dict(
+    prompt = templates.render("work.md", template["text"], prompt_mcp(template, manifest, dict(
         branch=branch, filename=filename, body=task["body"],
         plan=plans.brief(plan), context=_context_block(manifest),
         verification=profiles.verification_block(
             manifest, gatepolicy.required_lines(manifest)),
         acceptance=acceptance.criteria_prompt(task["body"], "implementer"),
-        **config.prompt_fields(filename, "in-progress"), **_progress_fields("work")))
+        **config.prompt_fields(filename, "in-progress"), **_progress_fields("work"))))
     proc, log_file, model = launch("work", prompt, worktree, agent_id,
                                     filename, log_path, manifest)
 
@@ -860,12 +887,12 @@ def start_review(filename: str, stage: str) -> dict:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     manifest = profiles.record(agent_id, _with_template(manifest, template))
 
-    prompt = templates.render("review.md", template["text"], dict(
+    prompt = templates.render("review.md", template["text"], prompt_mcp(template, manifest, dict(
         stage=stage, filename=filename, body=task["body"],
         context=profiles.prompt_block(manifest),
         verification=profiles.verification_block(
             manifest, gatepolicy.required_lines(manifest)),
-        **config.prompt_fields(filename, stage), **_progress_fields("review")))
+        **config.prompt_fields(filename, stage), **_progress_fields("review"))))
     proc, log_file, model = launch("review", prompt, config.REPO, agent_id,
                                     filename, log_path, manifest)
 
@@ -1047,6 +1074,8 @@ def forget_failure(filename: str) -> bool:
 def finish(agent_id: str, proc: subprocess.Popen, log_file) -> tuple[dict, bool, int]:
     rc = proc.wait()
     log_file.close()
+    # The run is over: its MCP token stops working now, not at its expiry.
+    mcpservice.revoke(agent_id)
     # A run that has gone cannot be waiting on a check, and evidence for a
     # run that ended mid-verification must say so rather than arriving
     # afterwards as though the run had seen it.
@@ -1189,9 +1218,9 @@ def start_pr_review(filename: str, stage: str) -> dict:
 
     pinned = reviews.provision(filename, stage, agent_id, found)
     try:
-        resolved = profiles.require(handbook.attach(profiles.manifest(
+        resolved = profiles.require(mcpservice.attach(handbook.attach(profiles.manifest(
             "review", filename, stage, review=checkout,
-            review_record=pinned), "review", card=filename))
+            review_record=pinned), "review", card=filename), "review"))
         profiles.pin(resolved)
         # The harness and model the preflight validated are the ones this
         # launch rides; a settings change landing in between refuses
@@ -1201,7 +1230,7 @@ def start_pr_review(filename: str, stage: str) -> dict:
                              "being prepared — nothing was launched; ask again")
         manifest = profiles.record(agent_id, _with_template(resolved, template))
 
-        prompt = templates.render("review-pr.md", template["text"], dict(
+        prompt = templates.render("review-pr.md", template["text"], prompt_mcp(template, manifest, dict(
             filename=filename, pr=task["pr"], branch=branch, body=task["body"],
             review=reviews.prompt_block(pinned),
             context=profiles.prompt_block(manifest),
@@ -1209,7 +1238,7 @@ def start_pr_review(filename: str, stage: str) -> dict:
                 manifest, gatepolicy.required_lines(manifest)),
             acceptance=acceptance.criteria_prompt(task["body"], "reviewer"),
             **githost.fragments("review-pr.md", branch),
-            **config.prompt_fields(filename, stage), **_progress_fields("review")))
+            **config.prompt_fields(filename, stage), **_progress_fields("review"))))
         proc, log_file, model = launch("review", prompt, Path(pinned["path"]),
                                         agent_id, filename, log_path, manifest)
     except BaseException:
@@ -1603,7 +1632,7 @@ def _start_pr_fix(filename: str, stage: str, operation: str | None,
     log_path.parent.mkdir(parents=True, exist_ok=True)
     manifest = profiles.record(agent_id, _with_template(manifest, template))
 
-    prompt = templates.render("act-pr.md", template["text"], dict(
+    prompt = templates.render("act-pr.md", template["text"], prompt_mcp(template, manifest, dict(
         filename=filename, branch=branch, pr=task["pr"], body=task["body"],
         base=plan["prBase"], remote=plan.get("appRemote") or "origin",
         plan=(plans.brief(plan) + repair_brief(target)
@@ -1613,7 +1642,7 @@ def _start_pr_fix(filename: str, stage: str, operation: str | None,
             manifest, gatepolicy.required_lines(manifest)),
         acceptance=acceptance.criteria_prompt(task["body"], "implementer"),
         **githost.fragments("act-pr.md", branch),
-        **config.prompt_fields(filename, stage), **_progress_fields("act-pr")))
+        **config.prompt_fields(filename, stage), **_progress_fields("act-pr"))))
     # act-pr is the one intent allowed to push: the PR must update.
     proc, log_file, model = launch("act-pr", prompt, worktree, agent_id,
                                     filename, log_path, manifest)

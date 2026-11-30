@@ -38,7 +38,7 @@ git log) as needed.
 
 {context}
 
-{verification}
+{mcp}{verification}
 
 {progress}
 

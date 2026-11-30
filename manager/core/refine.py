@@ -42,6 +42,7 @@ import acceptance
 import agents
 import config
 import handbook
+import mcpservice
 import phases
 import profiles
 import records
@@ -450,8 +451,8 @@ def request(filename: str, stage: str, *, comment_id: str | None = None,
         # resolved and pinned before anything is written: a board that
         # cannot launch a refinement refuses here, with no comment saved
         # the project handbook rides along as optional guidance (task 203)
-        manifest = profiles.require(handbook.attach(profiles.manifest(
-            "refine", filename, stage), "refine"))
+        manifest = profiles.require(mcpservice.attach(handbook.attach(
+            profiles.manifest("refine", filename, stage), "refine"), "refine"))
         profiles.pin(manifest)
 
         if text is not None:
@@ -514,7 +515,7 @@ def _launch(job: dict, card: str, entry: dict, manifest: dict,
         instruction=instruction, review=_review_text(review),
         guidance_read_only=fields["guidance_read_only"],
         task_path=fields["task_path"],
-        context=profiles.prompt_block(manifest))
+        context=mcpservice.with_context(profiles.prompt_block(manifest), manifest))
     proc, log_file, model = agents.launch("refine", prompt, config.REPO,
                                           agent_id, filename, log_path, manifest)
     name = agents.pick_name(filename)

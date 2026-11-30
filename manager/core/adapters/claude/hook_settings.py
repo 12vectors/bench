@@ -443,7 +443,8 @@ def brain_read_denies(profile: dict | None) -> list[str]:
 
 def settings(mode: str, commands: list[str],
              profile: dict | None = None, progress: str | None = None,
-             reads: list[dict] | None = None) -> dict:
+             reads: list[dict] | None = None,
+             mcp: list[dict] | None = None) -> dict:
     emit = Path(__file__).resolve().parent / "emit.py"
     hook = {"type": "command", "command": f'python3 "{emit}"', "timeout": 5}
     plain = [{"hooks": [hook]}]
@@ -456,6 +457,7 @@ def settings(mode: str, commands: list[str],
     }}
     perms = {}
     rules = allow_rules(mode, commands, profile) + progress_rules(mode, progress)
+    rules += mcp_rules(mcp or [])
     if mode in INTENTS:
         rules += [read_rule(r["path"]) for r in reads or []]
     if rules:
@@ -472,6 +474,83 @@ def settings(mode: str, commands: list[str],
     return out
 
 
+# MCP servers a run may reach. Without these flags the CLI loads every MCP
+# server the operator configured for themselves (user and local scope in
+# ~/.claude.json, a project's .mcp.json) and any `mcp__…` allow rule in
+# their own settings — so a headless run, a read-only review included,
+# would inherit tools and credentials nobody granted it. `--strict-mcp-config`
+# makes `--mcp-config` the only source, and the config names nothing until
+# bench's MCP gateway grants a run something. Passed inline: an empty
+# config holds no secret, and `run` keeps its `exec`.
+EMPTY_MCP_CONFIG = {"mcpServers": {}}
+
+
+MCP_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+MCP_TOOL = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+MCP_URL = re.compile(r"^http://127\.0\.0\.1:(\d{1,5})/r/([a-z0-9][a-z0-9_-]{0,47})/mcp$")
+# The run's token is referenced, never written: Claude Code expands
+# ${VAR} in an MCP config's headers from its own environment, where the
+# board put BENCH_MCP_TOKEN. So the token is in no argv and no file.
+MCP_AUTH = "Bearer ${BENCH_MCP_TOKEN}"
+
+
+class McpRefused(ValueError):
+    """AGENT_MCP names something bench's gateway would never hand out."""
+
+
+def mcp_grant(raw: str | None) -> list[dict]:
+    """The services bench's MCP gateway granted this run (AGENT_MCP), each
+    checked: a loopback gateway endpoint for that very service, and tool
+    names that can be spelled as rules. Anything else refuses the launch —
+    a grant that cannot be rendered exactly is not rendered more broadly."""
+    if not raw:
+        return []
+    try:
+        found = json.loads(raw)
+    except ValueError as exc:
+        raise McpRefused("AGENT_MCP does not parse") from exc
+    if not isinstance(found, dict) or found.get("v") != 1 \
+            or not isinstance(found.get("services"), list):
+        raise McpRefused("AGENT_MCP is not a version 1 grant")
+    services = []
+    for svc in found["services"]:
+        name = svc.get("name") if isinstance(svc, dict) else None
+        if not isinstance(name, str) or not MCP_NAME.match(name):
+            raise McpRefused(f"MCP service name {name!r} cannot be granted")
+        match = MCP_URL.match(str(svc.get("url", "")))
+        if not match or match.group(2) != name:
+            raise McpRefused(f"MCP service {name}: only bench's loopback "
+                             "gateway endpoint for that service may be granted")
+        tools = svc.get("tools")
+        if not isinstance(tools, list) or not tools or not all(
+                isinstance(t, str) and MCP_TOOL.match(t) for t in tools):
+            raise McpRefused(f"MCP service {name}: its tools cannot be "
+                             "spelled as rules")
+        services.append({"name": name, "url": svc["url"], "tools": list(tools)})
+    return services
+
+
+def mcp_config(grant: list[dict]) -> dict:
+    return {"mcpServers": {s["name"]: {"type": "http", "url": s["url"],
+                                       "headers": {"Authorization": MCP_AUTH}}
+                           for s in grant}}
+
+
+def mcp_rules(grant: list[dict]) -> list[str]:
+    """One allow rule per granted tool, so a headless run is never stopped
+    by a permission prompt. Bench's gateway is what enforces the grant."""
+    return [f"mcp__{s['name']}__{t}" for s in grant for t in s["tools"]]
+
+
+def mcp_flags(grant: list[dict] | None = None) -> list[str]:
+    """The MCP flags `run` passes on every launch, whatever the intent:
+    strict, so only the config bench hands the run counts, and that config
+    names the gateway endpoints granted — nothing when none was."""
+    config = mcp_config(grant) if grant else EMPTY_MCP_CONFIG
+    return ["--strict-mcp-config", "--mcp-config",
+            json.dumps(config, separators=(",", ":"))]
+
+
 def launch_flags(mode: str) -> list[str]:
     """The permission flags `run` passes beside --settings for one intent —
     the stance, and the vendor tools the run is launched without."""
@@ -486,6 +565,14 @@ if __name__ == "__main__":
         # one flag per line, for `run` to read into an array
         print("\n".join(launch_flags(sys.argv[2] if len(sys.argv) > 2 else "")))
         sys.exit(0)
+    if sys.argv[1:2] == ["--mcp-flags"]:
+        # one flag per line, for `run` to read into an array
+        try:
+            print("\n".join(mcp_flags(mcp_grant(os.environ.get("AGENT_MCP")))))
+        except McpRefused as exc:
+            print(f"claude adapter: refusing the launch — {exc}", file=sys.stderr)
+            sys.exit(CONTEXT_EXIT)
+        sys.exit(0)
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
     commands = split_commands(os.environ.get("AGENT_COMMANDS", ""))
     try:
@@ -493,7 +580,11 @@ if __name__ == "__main__":
                                os.environ.get("AGENT_GUIDANCE"))
         document = settings(mode, commands,
                             load_profile(os.environ.get("AGENT_PROFILE")),
-                            os.environ.get("AGENT_PROGRESS"), reads)
+                            os.environ.get("AGENT_PROGRESS"), reads,
+                            mcp_grant(os.environ.get("AGENT_MCP")))
+    except McpRefused as exc:
+        print(f"claude adapter: refusing the launch — {exc}", file=sys.stderr)
+        sys.exit(CONTEXT_EXIT)
     except ReadRefused as exc:
         print(f"claude adapter: refusing the launch — {exc}. An approved "
               f"input that cannot be granted exactly is not granted more "

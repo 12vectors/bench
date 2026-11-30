@@ -114,6 +114,7 @@
   "views/settings/draft.js -> views/settings/policy.js": 3,
   "views/settings/draft.js -> views/settings/shell.js": 2,
   "views/settings/installation.js -> views/settings/overview.js": 2,
+  "views/settings/mcp.js -> views/settings/overview.js": 2,
   "views/settings/overview.js -> views/doctor.js": 1,
   "views/settings/overview.js -> views/settings/agents.js": 2,
   "views/settings/overview.js -> views/settings/shell.js": 3,
@@ -144,6 +145,7 @@
   "views/settings/setupcards.js -> views/settings/agents.js": 2,
   "views/settings/setupcards.js -> views/settings/checks.js": 1,
   "views/settings/setupcards.js -> views/settings/installation.js": 1,
+  "views/settings/setupcards.js -> views/settings/mcp.js": 1,
   "views/settings/setupcards.js -> views/settings/overview.js": 2,
   "views/settings/setupcards.js -> views/settings/policy.js": 3,
   "views/settings/setupcards.js -> views/settings/preview.js": 1,
@@ -153,6 +155,7 @@
   "views/settings/setupcards.js -> views/settings/shell.js": 1,
   "views/settings/shell.js -> views/settings/agents.js": 3,
   "views/settings/shell.js -> views/settings/draft.js": 1,
+  "views/settings/shell.js -> views/settings/mcp.js": 1,
   "views/settings/shell.js -> views/settings/policy.js": 1,
   "views/settings/shell.js -> views/settings/setupcards.js": 3,
   "views/verification.js -> views/delivery.js": 2
