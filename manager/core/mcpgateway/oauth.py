@@ -107,6 +107,28 @@ def _valid_redirect(value: str) -> bool:
             and "@" not in parsed.netloc)
 
 
+class FreshProvider(OAuthClientProvider):
+    """The SDK's provider loads the stored tokens once and keeps them. A
+    pooled session lives across the gateway's own renewals, so before each
+    request this one reloads from the store when the store holds another
+    access token than the one in hand — a renewal reaches open sessions,
+    and a refresh token the renewal rotated is never used stale."""
+
+    async def _auth_flow(self, request):
+        held = await self.context.storage.get_tokens()
+        mine = self.context.current_tokens
+        if held is not None and (mine is None or held.access_token != mine.access_token):
+            self._initialized = False
+        flow = super()._auth_flow(request)
+        try:
+            outgoing = await flow.__anext__()
+            while True:
+                incoming = yield outgoing
+                outgoing = await flow.asend(incoming)
+        except StopAsyncIteration:
+            return
+
+
 class OAuth:
     def __init__(self, gateway, public_base: str = ""):
         self.gateway = gateway
@@ -127,8 +149,8 @@ class OAuth:
         held = (self.gateway.store.get(name) if self.gateway.store else None) or {}
         redirect = (held.get("client") or {}).get("redirect_uris", [None])[0] \
             or f"{self.public_base or 'http://127.0.0.1'}{CALLBACK_PATH}"
-        return OAuthClientProvider(svc["url"], _metadata(svc, redirect),
-                                   Storage(self.gateway, name), no_redirect, no_callback)
+        return FreshProvider(svc["url"], _metadata(svc, redirect),
+                             Storage(self.gateway, name), no_redirect, no_callback)
 
     # ── discovery ────────────────────────────────────────────────────
     async def discover(self, url: str) -> dict:

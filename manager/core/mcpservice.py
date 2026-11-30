@@ -51,6 +51,7 @@ PORT = int(config.setting("BOARD_MCP_PORT", "26072") or 26072)
 GRANT_HOURS = float(config.setting("BOARD_MCP_GRANT_HOURS", "12") or 12)
 TOKEN_STORE = config.setting("BOARD_MCP_TOKEN_STORE", "keyring").strip() or "keyring"
 CALL_TIMEOUT = config.setting("BOARD_MCP_CALL_TIMEOUT", "120").strip() or "120"
+IDLE = config.setting("BOARD_MCP_IDLE", "300").strip() or "300"
 STATUS_TTL = 10.0
 _LOCK = threading.RLock()
 _STATUS: dict = {"at": 0.0, "value": None}
@@ -222,7 +223,8 @@ def start() -> dict:
             proc = subprocess.Popen(
                 [str(runtime_python()), "-I", str(gateway_dir() / "gateway.py"),
                  "--state", str(root()), "--port", str(PORT),
-                 "--store", TOKEN_STORE, "--call-timeout", CALL_TIMEOUT],
+                 "--store", TOKEN_STORE, "--call-timeout", CALL_TIMEOUT,
+                 "--idle", IDLE],
                 stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                 env=env, start_new_session=True)
         finally:

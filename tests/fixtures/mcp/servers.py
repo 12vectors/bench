@@ -86,6 +86,10 @@ class Provider:
     async def exchange_refresh_token(self, client, token, scopes):
         self.refresh.pop(token.token, None)
         self.refreshes += 1
+        # a renewal ends the client's older access tokens, so a session
+        # still presenting one is refused
+        for old in [t for t, a in self.access.items() if a.client_id == client.client_id]:
+            self.access.pop(old, None)
         return self._issue(client.client_id, scopes or token.scopes, token.resource)
 
     async def load_access_token(self, token):
@@ -141,7 +145,37 @@ async def flip(request):
 async def stats(request):
     return PlainTextResponse(str(provider.refreshes if provider else 0))
 
+
+INITIALIZES = {"n": 0}   # sessions clients opened
+
+
+@srv.custom_route("/initializes", methods=["GET"])
+async def initializes(request):
+    return PlainTextResponse(str(INITIALIZES["n"]))
+
+
 app = srv.streamable_http_app()
+_inner = app
+
+
+async def app(scope, receive, send):  # noqa: F811 — counts MCP sessions opened
+    if scope["type"] != "http" or scope.get("method") != "POST" \
+            or not scope.get("path", "").startswith("/mcp"):
+        return await _inner(scope, receive, send)
+    first = await receive()
+    body = first.get("body", b"")
+    # a client opening a session: `initialize`, or the newer protocol's
+    # `server/discover`
+    if b'"initialize"' in body or b'"server/discover"' in body:
+        INITIALIZES["n"] += 1
+    sent = {"done": False}
+
+    async def replay():
+        if not sent["done"]:
+            sent["done"] = True
+            return first
+        return await receive()
+    return await _inner(scope, replay, send)
 
 if KIND == "key":
     class Key(BaseHTTPMiddleware):
@@ -150,6 +184,6 @@ if KIND == "key":
                     request.headers.get("x-key") != "fixture-key":
                 return PlainTextResponse("no key", status_code=401)
             return await call_next(request)
-    app.add_middleware(Key)
+    _inner.add_middleware(Key)
 
 uvicorn.run(app, host="127.0.0.1", port=PORT, log_level="warning")

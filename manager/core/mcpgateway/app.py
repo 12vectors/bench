@@ -33,6 +33,7 @@ from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 
 import upstream
 from gwstate import NAME_RE, State, definition_hash
+from pool import Pool, fingerprint
 from scrub import scrub
 from store import StoreUnavailable, open_store
 
@@ -44,7 +45,7 @@ _GRANT: contextvars.ContextVar[dict] = contextvars.ContextVar("grant")
 class Gateway:
     def __init__(self, root, *, port: int, store_kind: str = "keyring",
                  passphrase: str = "", call_timeout: float = 120.0,
-                 max_result: int = 1024 * 1024):
+                 max_result: int = 1024 * 1024, idle: float = 300.0):
         self.state = State(root)
         self.port = port
         self.call_timeout = call_timeout
@@ -58,6 +59,10 @@ class Gateway:
         # ("missing"), as last observed; and the last upstream outcome
         self.drift: dict[str, dict[str, tuple[str, str]]] = {}
         self.health: dict[str, dict] = {}
+        # one upstream session per (run, service), closed when the run's
+        # grant goes, when idle, or when the service's configuration changes
+        self.pool = Pool(self._open, idle=idle, live=self.state.grant_live,
+                         current=self._fingerprints)
         self.open_store(passphrase)
 
     def open_store(self, passphrase: str = "") -> None:
@@ -72,8 +77,17 @@ class Gateway:
             return self.oauth.provider(name, svc)
         return None
 
+    def _open(self, name: str, svc: dict):
+        return upstream.session(name, svc, self.store, self._auth_for(name, svc))
+
+    def _fingerprints(self) -> dict:
+        return {n: fingerprint(s) for n, s in self.state.services().items()
+                if s.get("enabled", True)}
+
     @contextlib.asynccontextmanager
     async def upstream(self, name: str, svc: dict):
+        """A one-shot session, for the board's own requests (listing a
+        service's tools for review): no run, so nothing to pool."""
         try:
             async with upstream.session(name, svc, self.store,
                                         self._auth_for(name, svc)) as client:
@@ -116,9 +130,7 @@ class Gateway:
         svc = self.state.service(name)
         if not allowed or svc is None:
             return types.ListToolsResult(tools=[])
-        async with self.upstream(name, svc) as client:
-            tools = await upstream.list_all_tools(client)
-        self.observe(name, svc, tools)
+        tools = await self._listed(grant, name, svc)
         out = []
         for tool in tools:
             approved = allowed.get(tool.name)
@@ -132,6 +144,27 @@ class Gateway:
                 continue
             out.append(tool)
         return types.ListToolsResult(tools=out)
+
+    async def _listed(self, grant: dict, name: str, svc: dict):
+        """The service's tools, through the run's pooled session. A session
+        that had served before and fails is closed and the listing tried once
+        more on a fresh one — listing changes nothing upstream."""
+        run = str(grant.get("tokenHash", ""))
+        for attempt in (0, 1):
+            reused = False
+            try:
+                async with self.pool.lease(run, name, svc) as (client, reused):
+                    tools = await upstream.list_all_tools(client)
+            except Exception as exc:
+                self.pool.broken(run, name, svc)
+                if attempt or not reused:
+                    self.note_error(name, exc)
+                    raise
+                continue
+            self.note_ok(name)
+            self.observe(name, svc, tools)
+            return tools
+        raise RuntimeError("unreachable")   # pragma: no cover
 
     def _refuse(self, grant, name, tool, code, why, arguments=None):
         self.state.record(grant.get("agent", ""), {
@@ -153,19 +186,29 @@ class Gateway:
             return self._refuse(grant, name, tool, "service-disabled",
                                 f"{name} is not enabled on this board", arguments)
         started = time.monotonic()
+        run = str(grant.get("tokenHash", ""))
         try:
-            async with self.upstream(name, svc) as client:
-                listed = await upstream.list_all_tools(client)
-                self.observe(name, svc, listed)
-                current = {t.name: t for t in listed}
-                found = current.get(tool)
-                if found is None or definition_hash(upstream.tool_dict(found)) != approved:
-                    return self._refuse(grant, name, tool, "tool-changed",
-                                        "the tool's definition changed since it was "
-                                        "approved; an operator must review it",
-                                        arguments)
-                with anyio.fail_after(self.call_timeout):
-                    result = await client.call_tool(tool, arguments)
+            # the definition is checked on every call, through the same
+            # session the call then rides; only the listing may be retried —
+            # a call that failed is never sent twice
+            listed = await self._listed(grant, name, svc)
+            found = {t.name: t for t in listed}.get(tool)
+            if found is None or definition_hash(upstream.tool_dict(found)) != approved:
+                return self._refuse(grant, name, tool, "tool-changed",
+                                    "the tool's definition changed since it was "
+                                    "approved; an operator must review it",
+                                    arguments)
+            try:
+                async with self.pool.lease(run, name, svc) as (client, _reused):
+                    with anyio.fail_after(self.call_timeout):
+                        result = await client.call_tool(tool, arguments)
+            except TimeoutError:
+                self.pool.broken(run, name, svc)
+                raise
+            except Exception as exc:
+                self.pool.broken(run, name, svc)
+                self.note_error(name, exc)
+                raise
         except TimeoutError:
             return self._refuse(grant, name, tool, "timeout",
                                 f"no answer within {self.call_timeout:.0f}s", arguments)
@@ -239,6 +282,7 @@ class Gateway:
 
         async def status(request):
             return JSONResponse({"version": VERSION, "store": self.store_status(),
+                                 "sessions": self.pool.status(),
                                  "services": {n: self.service_status(n, s)
                                               for n, s in self.state.services().items()}})
 
@@ -301,7 +345,7 @@ class Gateway:
 
         @contextlib.asynccontextmanager
         async def lifespan(_app):
-            async with manager.run():
+            async with manager.run(), self.pool.running():
                 if self.oauth is not None:
                     async with self.oauth.running():
                         yield

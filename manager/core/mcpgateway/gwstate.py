@@ -108,7 +108,12 @@ class State:
         unreadable, malformed, expired or mismatched file grants nothing."""
         if not token or len(token) > 512:
             return None
-        digest = token_hash(token)
+        return self.grant_by_hash(token_hash(token))
+
+    def grant_by_hash(self, digest: str) -> dict | None:
+        """The grant filed under one token hash, by the same rules."""
+        if not re.match(r"^[0-9a-f]{64}$", digest or ""):
+            return None
         cached = self._grants.get(digest)
         if cached is None:
             cached = self._grants[digest] = _Cached(self.grants_dir / f"{digest}.json")
@@ -123,6 +128,15 @@ class State:
         if not isinstance(found.get("services"), dict):
             return None
         return found
+
+    def grant_live(self, digest: str) -> bool:
+        """Whether the run behind a token hash still holds its grant: the
+        board revoked nothing and it has not expired. A pooled session is
+        closed the moment this turns false."""
+        if self.grant_by_hash(digest) is not None:
+            return True
+        self._grants.pop(digest, None)
+        return False
 
     @staticmethod
     def granted_tools(grant: dict, service: str) -> dict[str, str]:

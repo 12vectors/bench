@@ -112,9 +112,23 @@ class Gateway(unittest.TestCase):
         except subprocess.TimeoutExpired:
             proc.kill()
 
+    def _procs_on(self, port):
+        return [p for p, at in getattr(self, "_served", []) if at == port]
+
+    def service_again(self, name, kind, port, lifetime=3600):
+        for _ in range(50):
+            with socket.socket() as sock:
+                if sock.connect_ex(("127.0.0.1", port)) != 0:
+                    break
+            time.sleep(0.1)
+        proc = self.spawn([str(SERVERS), kind, str(port), str(lifetime)])
+        self._served = getattr(self, "_served", []) + [(proc, port)]
+        _wait(port)
+
     def service(self, name, kind, lifetime=3600, auth=None) -> int:
         port = _port()
-        self.spawn([str(SERVERS), kind, str(port), str(lifetime)])
+        proc = self.spawn([str(SERVERS), kind, str(port), str(lifetime)])
+        self._served = getattr(self, "_served", []) + [(proc, port)]
         _wait(port)
         base = f"http://127.0.0.1:{port}"
         self.services[name] = {"url": f"{base}/mcp", "transport": "http",
@@ -127,7 +141,7 @@ class Gateway(unittest.TestCase):
             json.dumps({"v": 1, "services": self.services}))
         return port
 
-    def gateway(self, store="memory", passphrase=None) -> int:
+    def gateway(self, store="memory", passphrase=None, idle=None) -> int:
         self.gw_port = _port()
         env = {k: v for k, v in os.environ.items() if not k.startswith("BENCH_MCP")}
         if store == "memory":
@@ -136,7 +150,8 @@ class Gateway(unittest.TestCase):
         if passphrase is not None:
             env["BENCH_MCP_PASSPHRASE"] = passphrase
         self.spawn([str(GATEWAY), "--state", str(self.state), "--port",
-                    str(self.gw_port), "--store", store], env=env)
+                    str(self.gw_port), "--store", store]
+                   + (["--idle", str(idle)] if idle is not None else []), env=env)
         _wait(self.gw_port)
         return self.gw_port
 
@@ -220,6 +235,79 @@ class Gateway(unittest.TestCase):
         self.grant("run-1", {"notes": {"get_note": tools["get_note"]}})
         seen = self.agent("notes", "run-1", [["get_note", {"id": "1"}]])
         self.assertEqual(seen["tools"], ["get_note"])
+        self.assertEqual(seen["get_note"], {"error": False, "text": "first note"})
+
+    def initializes(self, port) -> int:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/initializes", timeout=10) as r:
+            return int(r.read().decode())
+
+    # ── one upstream session per run and service ─────────────────────
+    def test_a_runs_calls_reuse_one_upstream_session(self):
+        port = self.service("notes", "open")
+        self.gateway()
+        tools = self.approved("notes")
+        before = self.initializes(port)               # the review listing
+        self.grant("run-1", {"notes": {"get_note": tools["get_note"]}})
+        self.agent("notes", "run-1", [["get_note", {"id": "1"}], ["get_note", {"id": "1"}]])
+        self.agent("notes", "run-1", [["get_note", {"id": "1"}]])
+        self.assertEqual(self.initializes(port) - before, 1,
+                         "list, three calls and a second agent session ride one upstream")
+        # another run never shares it
+        self.grant("run-2", {"notes": {"get_note": tools["get_note"]}}, agent="card-8-1")
+        self.agent("notes", "run-2", [["get_note", {"id": "1"}]])
+        self.assertEqual(self.initializes(port) - before, 2)
+        _, status = self.control("status")
+        self.assertEqual(status["sessions"]["open"], 2)
+
+    def test_a_revoked_run_loses_its_session(self):
+        self.service("notes", "open")
+        self.gateway()
+        tools = self.approved("notes")
+        path = self.grant("run-1", {"notes": {"get_note": tools["get_note"]}})
+        self.grant("run-2", {"notes": {"get_note": tools["get_note"]}}, agent="card-8-1")
+        self.agent("notes", "run-1", [["get_note", {"id": "1"}]])
+        path.unlink()                                   # the run ended
+        self.agent("notes", "run-2", [["get_note", {"id": "1"}]])
+        _, status = self.control("status")
+        self.assertEqual(status["sessions"]["open"], 1, "only run-2's session is left")
+
+    def test_an_idle_session_is_closed(self):
+        port = self.service("notes", "open")
+        self.gateway(idle=1)
+        tools = self.approved("notes")
+        before = self.initializes(port)
+        self.grant("run-1", {"notes": {"get_note": tools["get_note"]}})
+        self.agent("notes", "run-1", [["get_note", {"id": "1"}]])
+        time.sleep(2)
+        self.agent("notes", "run-1", [["get_note", {"id": "1"}]])
+        self.assertEqual(self.initializes(port) - before, 2)
+
+    def test_a_renewed_token_reaches_an_open_session(self):
+        port = self.service("notes", "oauth")
+        self.gateway()
+        self.sign_in("notes")
+        tools = self.approved("notes")
+        self.grant("run-1", {"notes": {"get_note": tools["get_note"]}})
+        self.agent("notes", "run-1", [["get_note", {"id": "1"}]])
+        before = self.initializes(port)
+        _, renewed = self.control("oauth/renew", {"service": "notes"})
+        self.assertTrue(renewed["ok"], renewed)
+        seen = self.agent("notes", "run-1", [["get_note", {"id": "1"}]])
+        self.assertEqual(seen["get_note"], {"error": False, "text": "first note"})
+        self.assertEqual(self.initializes(port), before,
+                         "the open session took the renewed token; nothing reopened")
+
+    def test_a_broken_session_is_reopened_once(self):
+        port = self.service("notes", "open")
+        self.gateway()
+        tools = self.approved("notes")
+        self.grant("run-1", {"notes": {"get_note": tools["get_note"]}})
+        self.agent("notes", "run-1", [["get_note", {"id": "1"}]])
+        # the upstream restarts: the pooled session's server-side state is gone
+        for proc in self._procs_on(port):
+            self._stop(proc)
+        self.service_again("notes", "open", port)
+        seen = self.agent("notes", "run-1", [["get_note", {"id": "1"}]])
         self.assertEqual(seen["get_note"], {"error": False, "text": "first note"})
 
     def test_a_service_nobody_signed_in_to_says_so(self):

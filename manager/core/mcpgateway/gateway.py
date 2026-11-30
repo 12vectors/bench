@@ -29,6 +29,9 @@ def main(argv=None) -> int:
     parser.add_argument("--store", default=os.environ.get("BOARD_MCP_TOKEN_STORE", "keyring"))
     parser.add_argument("--call-timeout", type=float,
                         default=float(os.environ.get("BOARD_MCP_CALL_TIMEOUT", "120")))
+    parser.add_argument("--idle", type=float,
+                        default=float(os.environ.get("BOARD_MCP_IDLE", "300")),
+                        help="seconds a run's upstream session may sit unused")
     parser.add_argument("--public-base", default="",
                         help="the board's own origin, for OAuth redirects")
     args = parser.parse_args(argv)
@@ -40,7 +43,8 @@ def main(argv=None) -> int:
 
     passphrase = os.environ.pop("BENCH_MCP_PASSPHRASE", "")
     gateway = Gateway(args.state, port=args.port, store_kind=args.store,
-                      passphrase=passphrase, call_timeout=args.call_timeout)
+                      passphrase=passphrase, call_timeout=args.call_timeout,
+                      idle=args.idle)
     oauth.attach(gateway, public_base=args.public_base)
     uvicorn.run(gateway.app(), host="127.0.0.1", port=args.port,
                 log_level="warning", access_log=False)
