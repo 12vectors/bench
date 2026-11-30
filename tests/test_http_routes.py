@@ -287,9 +287,12 @@ class EveryMutationRefusesAHostilePage(unittest.TestCase):
         # on its queue, browser-mutation; task 207 one, acknowledging
         # agent activity in the inbox, browser-mutation; task 210 six,
         # comments on selected Brain text (open, reply, resolve, reopen,
-        # reanchor, ask), browser-mutation
-        self.assertEqual(123, len(self.routes))
-        self.assertEqual(37, sum(1 for k in self.routes.values()
+        # reanchor, ask), browser-mutation; MCP services ten (install the
+        # gateway runtime, discover, save, enable, remove, sign out, begin
+        # and complete an OAuth sign-in, list a service's tools, unlock the
+        # token store), policy-mutation
+        self.assertEqual(133, len(self.routes))
+        self.assertEqual(47, sum(1 for k in self.routes.values()
                                  if k == "policy-mutation"))
 
     def test_a_cross_origin_form_is_refused(self):

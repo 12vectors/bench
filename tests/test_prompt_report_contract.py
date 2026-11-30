@@ -24,7 +24,7 @@ SENTINEL = "Whatever the outcome, write the report itself for its reader"
 
 # Dummy values for every placeholder any template uses. The layout-
 # dependent three come from config.prompt_fields() at launch (task 56).
-FIELDS = {"branch": "task/x", "stage": "backlog", "filename": "x.md",
+FIELDS = {"mcp": "", "branch": "task/x", "stage": "backlog", "filename": "x.md",
           "body": "content", "pr": "https://example.test/pr/1",
           "task_path": "/work/tasks/backlog/x.md",
           "guidance": "Read AGENTS.md.",

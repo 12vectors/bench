@@ -18,12 +18,11 @@ import { $, esc } from '../../lib/dom.js';
 import { toast } from '../../lib/toast.js';
 import { spanel, sref } from './overview.js';
 
-const HEADERS = { 'Content-Type': 'application/json', 'X-Bench-Settings': '1' };
-
 async function call(action, body) {
   try {
     const res = await fetch(`/api/mcp/${action}`, {
-      method: 'POST', headers: HEADERS, body: JSON.stringify(body || {}) });
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Bench-Settings': '1' },
+      body: JSON.stringify(body || {}) });
     const data = await res.json().catch(() => ({}));
     return { ok: res.ok, status: res.status, data };
   } catch (e) {

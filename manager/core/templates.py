@@ -545,6 +545,9 @@ def render(name: str, text: str, fields: dict[str, str]) -> str:
     # not pass them: the provider in force supplies the words a launch
     # would, formatted with the card's branch.
     filled = dict(githost.fragments(name, str(fields.get("branch") or "")))
+    # a caller that names no MCP manifest has granted nothing: the block
+    # is empty, as it is for every run with no service (agents.prompt_mcp)
+    filled["mcp"] = ""
     filled.update(fields)
     return text.format(**{k: str(v) for k, v in filled.items() if k in allowed})
 

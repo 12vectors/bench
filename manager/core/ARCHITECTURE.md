@@ -582,6 +582,8 @@ neither.
 | progress records | `progress` | `progress._LOCK` | no |
 | required-check batches, review-entry record | `required` | `required._LOCK`, `_ON_REVIEW_LOCK` | no |
 | refinement jobs | `refine` | the refine registry | no |
+| MCP service registry (`manager/local/mcp.json`), its history | `mcppolicy` | `mcppolicy._LOCK`, held to the revision the page read | yes |
+| MCP gateway configuration, per-run grants | `mcpservice` (`agents` decides when to issue and revoke) | `mcpservice._LOCK` | yes |
 | report filing operations, the Brain's review index (task 169) | `reportfiling` (`agents` decides when to file) | `reportfiling.LOCK`, interprocess | yes |
 | orchestrator reasoning jobs, facts documents, retained responses (task 139) | `reasoning` | `reasoning.LOCK` | no |
 | Brain drafting requests: conversation, rounds, validated proposal, source bindings (task 175) | `braindraft` (the entry itself is `brainwrite`'s) | `braindraft.LOCK` | no |
@@ -634,6 +636,9 @@ execowner.ensure_installation_id
 gates.override
 gates.record_verdict
 integration.record_attempt
+mcppolicy._write
+mcpservice.issue
+mcpservice.write_config
 operations.begin
 operations.queue_remove
 operations.queue_sync
