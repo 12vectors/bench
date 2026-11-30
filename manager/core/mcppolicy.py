@@ -292,7 +292,14 @@ def gateway_config(registry: dict | None = None) -> dict:
     for svc in doc.get("services") or []:
         auth = dict(svc.get("auth") or {"kind": "none"})
         out[svc["name"]] = {"url": svc["url"], "transport": svc.get("transport", "http"),
-                            "enabled": bool(svc.get("enabled")), "auth": auth}
+                            "enabled": bool(svc.get("enabled")), "auth": auth,
+                            # the definitions the operator approved, so the
+                            # gateway can say which of them have drifted
+                            # (not a grant: grants are per run)
+                            "approved": {t: e["sha256"] for t, e in
+                                         sorted((svc.get("tools") or {}).items())
+                                         if e.get("enabled", True)
+                                         and isinstance(e.get("sha256"), str)}}
     return {"v": 1, "services": out}
 
 

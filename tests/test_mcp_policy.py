@@ -127,7 +127,11 @@ class Roles(Isolated):
         self.registry(service())
         config_ = mcppolicy.gateway_config()
         self.assertEqual(set(config_["services"]["notes"]),
-                         {"url", "transport", "enabled", "auth"})
+                         {"url", "transport", "enabled", "auth", "approved"})
+        # the approved definitions, by hash, so drift can be told — no
+        # description, role or credential
+        self.assertEqual(config_["services"]["notes"]["approved"],
+                         {t: e["sha256"] for t, e in service()["tools"].items()})
 
 
 class Manifest(Isolated):
@@ -264,6 +268,165 @@ class Grants(Isolated):
         self.assertEqual(mcpservice.sweep(), 2)
         self.assertEqual(sorted(p.stem for p in mcpservice._runs_dir().glob("*.json")),
                          ["alive"])
+
+
+
+class Visibility(Isolated):
+    """Where a run's MCP access is shown: the launch check and Focus, the
+    Configuration check, the inbox and stop.sh — all reads."""
+
+    def running(self, services, running=True):
+        mcpservice._STATUS.update(at=time.time(), value={
+            "running": running, "services": services,
+            "store": {"kind": "memory", "note": "memory", "problem": None}})
+        self.addCleanup(mcpservice._STATUS.update, at=0.0, value=None)
+
+    def test_the_launch_reading_carries_the_grant_and_omissions(self):
+        import profiles
+        self.registry(service(auth={"kind": "none"}), service(name="docs", auth={"kind": "oauth"}))
+        self.running({"docs": {"signedIn": False}})
+        found = mcpservice.attach({"intent": "review",
+                                   "selection": {"harness": {"name": "claude"}}}, "review")
+        public = profiles.public(found)
+        self.assertEqual(public["mcp"]["role"], "reviewer")
+        self.assertEqual([s["name"] for s in public["mcp"]["services"]], ["notes"])
+        self.assertEqual([t["name"] for t in public["mcp"]["services"][0]["tools"]],
+                         ["get_note"], "a reviewer is shown read tools only")
+        self.assertEqual(public["mcp"]["omitted"], [{"name": "docs", "why": "sign-in needed"}])
+
+    def test_calls_are_read_back_bounded_and_by_run_name_only(self):
+        calls = mcpservice.root() / "calls"
+        calls.mkdir(parents=True)
+        lines = [json.dumps({"at": i, "service": "notes", "tool": "get_note",
+                             "outcome": "ok"}) for i in range(60)]
+        (calls / "card-1-1.jsonl").write_text("\n".join(lines + ["not json"]) + "\n")
+        found = mcpservice.calls("card-1-1", 50)
+        self.assertEqual(len(found), 49, "the last 50 lines, the broken one skipped")
+        self.assertEqual(found[-1]["at"], 59)
+        self.assertEqual(mcpservice.calls("../etc/passwd"), [])
+        self.assertEqual(mcpservice.calls("nobody"), [])
+
+    def item(self):
+        import attention
+        return attention._mcp_services()
+
+    def test_no_enabled_service_reads_nothing(self):
+        self.registry(service(enabled=False))
+        mcpservice._STATUS.update(at=0.0, value=None)
+        self.assertEqual(self.item(), [])
+
+    def test_a_gateway_that_cannot_be_read_is_a_source_not_read(self):
+        self.registry(service())
+        self.running({}, running=False)
+        with self.assertRaises(RuntimeError):
+            self.item()
+
+    def test_sign_in_and_drift_are_one_item_with_a_key_per_transition(self):
+        self.registry(service())
+        self.running({"notes": {"signedIn": True}})
+        self.assertEqual(self.item(), [], "a signed-in service with no drift asks nothing")
+        self.running({"notes": {"signedIn": False}})
+        [lapsed] = self.item()
+        self.assertEqual((lapsed["id"], lapsed["state"], lapsed["href"]),
+                         ("mcp:notes", "needs-attention", "/settings/mcp"))
+        self.running({"notes": {"signedIn": True, "refreshError": "invalid_grant"}})
+        [failed] = self.item()
+        self.assertNotEqual(failed["key"], lapsed["key"], "a new failure is a new transition")
+        self.running({"notes": {"signedIn": True, "drift": {"get_note": "changed"}}})
+        [drift] = self.item()
+        self.assertIn("1 tool changed", drift["label"])
+        self.assertNotIn("invalid_grant", json.dumps(drift), "no upstream text in the item")
+
+    def test_needs_attention_is_noticed_and_waits(self):
+        import attention
+        self.assertIn("needs-attention", attention.NOTABLE)
+        self.assertIn("needs-attention", attention.WAITING)
+        self.assertEqual(attention.WORDS["needs-attention"], "Needs you in Settings")
+
+    def rows(self):
+        return {r["name"]: r for r in mcpservice.doctor_findings()}
+
+    def test_doctor_with_no_service_is_one_skipped_row(self):
+        self.assertEqual(list(self.rows()), ["mcp:registry"])
+        self.assertEqual(self.rows()["mcp:registry"]["outcome"], "skipped")
+
+    def test_doctor_rows_are_static_and_name_what_to_do(self):
+        import subprocess
+        import urllib.request
+        self.registry(service())
+        self.running({"notes": {"signedIn": False, "drift": {"add_note": "missing"}}})
+        called = []
+        real = (subprocess.Popen, urllib.request.urlopen)
+        subprocess.Popen = urllib.request.urlopen = lambda *a, **k: called.append(a)
+        try:
+            rows = self.rows()
+        finally:
+            subprocess.Popen, urllib.request.urlopen = real
+        self.assertEqual(called, [], "the Configuration check starts and asks nothing")
+        self.assertEqual(rows["mcp:runtime"]["outcome"], "deferred")
+        self.assertIn("mcp:service:notes", rows)
+        # the gateway is not running here, so the service cannot be handed out
+        self.assertEqual(rows["mcp:service:notes"]["outcome"], "failed")
+        self.assertIn("add_note", rows["mcp:service:notes"]["detail"])
+        import doctor
+        self.assertEqual({doctor.finding_area(r) for r in rows.values()}, {"MCP services"})
+
+    def test_the_doctor_is_handed_the_reading_by_composition(self):
+        import board
+        import doctor
+        board.wire()
+        self.assertIn(mcpservice.doctor_findings, doctor.INSPECT_HOOKS)
+        board.wire()
+        self.assertEqual(doctor.INSPECT_HOOKS.count(mcpservice.doctor_findings), 1)
+
+    def test_conformance_holds_claude_to_the_gateway(self):
+        import doctor
+        import profiles
+        found = profiles.resolve("work", worktree=doctor.example_worktree())
+        adapter = found["adapter"]
+        if adapter["name"] != "claude":
+            self.skipTest("this board's work intent does not ride claude")
+        rows = {r["name"]: r for r in doctor._mcp_rows(
+            adapter, doctor._conformance_seam(adapter), "work", found)}
+        for name in ("mcp-servers", "mcp-rules", "mcp-isolation", "mcp-refusal"):
+            self.assertEqual(rows[name]["outcome"], "passed", (name, rows[name]["detail"]))
+
+    def test_conformance_says_opencode_is_not_held(self):
+        import doctor
+        import profiles
+        found = profiles.resolve("work", worktree=doctor.example_worktree())
+        adapter = dict(found["adapter"], name="opencode",
+                       path=str(CORE / "adapters" / "opencode"))
+        rows = {r["name"]: r for r in doctor._mcp_rows(
+            adapter, doctor._conformance_seam(adapter), "work", found)}
+        self.assertEqual(rows["mcp-servers"]["outcome"], "passed")
+        self.assertEqual(rows["mcp-isolation"]["outcome"], "deferred",
+                         "never 'passed' for a harness that cannot be held")
+        self.assertEqual(rows["mcp-refusal"]["outcome"], "passed")
+
+
+class StopScript(Isolated):
+    def test_stop_refuses_while_a_run_holds_a_grant(self):
+        import os
+        import shutil
+        import subprocess
+        tm = Path(self._tmp.name) / "tm"
+        (tm / "manager" / "core").mkdir(parents=True)
+        shutil.copy(REPO / "stop.sh", tm / "stop.sh")
+        runs = tm / "manager" / "local" / "state" / "mcp" / "runs"
+        runs.mkdir(parents=True)
+        (runs / "card-7-1.json").write_text(json.dumps(
+            {"tokenHash": "x" * 64, "expires": time.time() + 600, "pid": os.getpid()}))
+        (runs / "gone.json").write_text(json.dumps(
+            {"tokenHash": "y" * 64, "expires": time.time() + 600, "pid": 2 ** 22 + 7}))
+        script = (tm / "stop.sh").read_text()
+        # the grant check alone, as stop.sh runs it after its port probe
+        start = script.index('mcp_runs="$(python3')
+        end = script.index("GRANTS\n)\"") + len("GRANTS\n)\"")
+        snippet = 'TM="%s"\n' % tm + script[start:end] + '\necho "$mcp_runs"\n'
+        out = subprocess.run(["bash", "-c", snippet], capture_output=True, text=True)
+        self.assertEqual(out.stdout.strip(), "card-7-1",
+                         "an alive, unexpired grant counts; a gone process does not")
 
 
 if __name__ == "__main__":

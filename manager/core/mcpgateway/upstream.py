@@ -18,6 +18,11 @@ from mcp.client.streamable_http import create_mcp_http_client, streamable_http_c
 
 from store import StoreUnavailable
 
+try:                                   # 3.11+; the runtime may be 3.10, where
+    BaseExceptionGroup                 # anyio ships the backport
+except NameError:                      # pragma: no cover — version-dependent
+    from exceptiongroup import BaseExceptionGroup  # noqa: A004
+
 
 class SignInNeeded(RuntimeError):
     """The service needs a credential the store does not hold."""

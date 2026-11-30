@@ -40,7 +40,7 @@ const TOLD = 'bench-attention-told';
 const TOLD_MAX = 400;
 const FILTERS = [['all', 'All'], ['unread', 'Unread'], ['running', 'Running']];
 const TONE = {
-  'running': 'working', 'needs-answer': 'attention', 'answer-ready': 'calm', 'proposal-ready': 'attention',
+  'running': 'working', 'needs-answer': 'attention', 'needs-attention': 'attention', 'answer-ready': 'calm', 'proposal-ready': 'attention',
   'applied': 'calm', 'finished': 'calm', 'declined': 'attention', 'failed': 'alarm', 'cancelled': 'neutral',
   'interrupted': 'alarm', 'unknown': 'alarm', 'closed': 'neutral', 'resolved': 'neutral',
 };
@@ -135,7 +135,8 @@ function it_word(it) { return it.label || (A.data && A.data.words && A.data.word
 function notificationBody(it) {
   const card = it.card && /^\d+$/.test(String(it.card.number || '')) ? ` · #${parseInt(it.card.number, 10)}` : '';
   const kind = { run: 'Agent run', ask: 'Orchestrator question', refine: 'Card refinement', question: 'Owner question',
-    'brain-draft': 'Brain Agent draft', 'brain-seed': 'Brain seed draft', 'brain-evaluate': 'Brain evaluation' }[it.kind] || 'Agent';
+    'brain-draft': 'Brain Agent draft', 'brain-seed': 'Brain seed draft', 'brain-evaluate': 'Brain evaluation',
+    'mcp-service': 'MCP service' }[it.kind] || 'Agent';
   return `${kind}${card}: ${String(it_word(it)).slice(0, 90)}`;
 }
 

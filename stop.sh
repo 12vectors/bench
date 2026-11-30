@@ -2,6 +2,7 @@
 # Stop the task manager board.
 #
 #     ./.task-manager/stop.sh            # refuses while agents are running
+#                                        # (or runs hold MCP gateway grants)
 #     ./.task-manager/stop.sh --force    # stop anyway (agents keep running,
 #                                        # but the board loses their endings:
 #                                        # no auto-move, no PR, no decline)
@@ -82,6 +83,37 @@ agents="${probe#ours }"
 if [ -n "$agents" ] && [ "$FORCE" != "--force" ]; then
   echo "Agents are still working: $agents"
   echo "Stopping now would lose their endings (auto-move, PR, decline handling)."
+  echo "Wait for them, hold them from the board, or run: ./.task-manager/stop.sh --force"
+  exit 1
+fi
+
+# A run can outlive the board's registry (a board restarted under it) and
+# still hold an MCP gateway grant. Stopping the board stops nothing of the
+# gateway — those runs keep their access — but it does lose their endings,
+# so they count as running here too. Read off disk: alive and unexpired.
+mcp_runs="$(python3 - "$TM/manager/local/state/mcp/runs" <<'GRANTS'
+import json, os, sys, time
+from pathlib import Path
+held = []
+try:
+    paths = sorted(Path(sys.argv[1]).glob("*.json"))
+except OSError:
+    paths = []
+for path in paths:
+    try:
+        rec = json.loads(path.read_text())
+        if float(rec.get("expires") or 0) < time.time():
+            continue
+        os.kill(int(rec.get("pid")), 0)
+    except (OSError, ValueError, TypeError):
+        continue
+    held.append(path.stem)
+print(", ".join(held))
+GRANTS
+)"
+if [ -n "$mcp_runs" ] && [ "$FORCE" != "--force" ]; then
+  echo "Runs still hold MCP gateway access: $mcp_runs"
+  echo "Stopping the board would lose their endings; the gateway keeps serving them."
   echo "Wait for them, hold them from the board, or run: ./.task-manager/stop.sh --force"
   exit 1
 fi

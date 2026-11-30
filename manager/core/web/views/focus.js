@@ -74,7 +74,7 @@ function permissionsPanel(agent) {
   return head(esc(`${found.intent} · ${found.cwd.policy}`)) +
     reviewRows(found) +
     grantRows(found) +
-    inputRows(found, { handbook: true, now: cached.handbookNow }) +
+    inputRows(found, { handbook: true, now: cached.handbookNow, mcpCalls: cached.mcpCalls }) +
     `<div class="check-row"><span class="glyph">↑</span>` +
     `<span class="name">may</span>` +
     `<span class="state">${esc(may.join(', ') || 'change nothing')}</span></div>` +

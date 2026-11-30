@@ -362,13 +362,16 @@ async function fetchManifest(agentId) {
                              freshness: data.freshness || null,
                              // the handbook as it reads today, kept apart
                              // from what this run was given (task 203)
-                             handbookNow: data.handbookNow || null };
+                             handbookNow: data.handbookNow || null,
+                             // what the run called through the MCP gateway
+                             mcpCalls: data.mcpCalls || null };
     if (S.view === 'focus') scheduleRender();
   } catch {
     S.manifests[agentId] = { at: Date.now(),
                              manifest: cached ? cached.manifest : null,
                              freshness: cached ? cached.freshness : null,
-                             handbookNow: cached ? cached.handbookNow : null };
+                             handbookNow: cached ? cached.handbookNow : null,
+                             mcpCalls: cached ? cached.mcpCalls : null };
   }
 }
 

@@ -29,6 +29,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -40,6 +41,7 @@ import urllib.request
 from pathlib import Path
 
 import config
+import doctor
 import mcppolicy
 import records
 import state
@@ -289,6 +291,92 @@ def status(force: bool = False) -> dict:
     return value
 
 
+# ── the Configuration check's rows ───────────────────────────────────
+def _daemon_alive() -> bool:
+    record = _daemon()
+    return bool(record.get("pid")) and _alive(record["pid"]) and _owned(record)
+
+
+def doctor_findings() -> list[dict]:
+    """What the Configuration check says about MCP services. Static: the
+    registry, the runtime stamp, the daemon record and the gateway's last
+    cached reading — no probe is started, no gateway is asked, nothing is
+    written. A board with no service says so in one row."""
+    f = doctor.finding
+    registry = mcppolicy.read()
+    services = registry["doc"].get("services") or []
+    enabled = [s for s in services if s.get("enabled")]
+    rows = []
+    if registry["problems"]:
+        rows.append(f("inspect", "mcp:registry", "failed",
+                      "whether the MCP service registry reads as valid",
+                      "; ".join(p.get("why", str(p)) if isinstance(p, dict) else str(p)
+                                for p in registry["problems"][:5]),
+                      remedy="Fix manager/local/mcp.json, or edit the services "
+                             "again in Settings → MCP services."))
+    elif not services:
+        rows.append(f("inspect", "mcp:registry", "skipped",
+                      "which MCP services agents may be given",
+                      "none — no run is given an MCP service, and none of the "
+                      "operator's own reaches a run either"))
+        return rows
+    else:
+        rows.append(f("inspect", "mcp:registry", "passed",
+                      "which MCP services agents may be given",
+                      f"{len(services)} registered, {len(enabled)} enabled"))
+    rt = runtime_status()
+    rows.append(f("inspect", "mcp:runtime",
+                  "passed" if rt["state"] == "current" else
+                  ("deferred" if enabled else "skipped"),
+                  "whether the gateway's runtime is installed from the current lock",
+                  rt.get("why") or "installed from the current requirements.lock",
+                  remedy=None if rt["state"] == "current" else
+                  "Install gateway runtime in Settings → MCP services, or "
+                  "board.py --mcp-install. It downloads pinned packages from PyPI."))
+    cached = _STATUS.get("value") or {}
+    alive = _daemon_alive()
+    rows.append(f("inspect", "mcp:gateway",
+                  "passed" if alive else ("failed" if enabled and rt["state"] == "current"
+                                          else "skipped"),
+                  "whether the MCP gateway is running",
+                  (f"running on 127.0.0.1:{_daemon().get('port') or PORT}" if alive else
+                   "not running" + ("" if enabled else " — no service is enabled")),
+                  remedy=None if alive or not enabled else
+                  "The board starts it on its next beat once the runtime is "
+                  "installed; its log is manager/local/state/mcp/gateway.log."))
+    store = cached.get("store") or {}
+    if alive and store:
+        rows.append(f("inspect", "mcp:token-store",
+                      "failed" if store.get("problem") else "passed",
+                      "where the gateway keeps service credentials",
+                      store.get("problem") or store.get("note") or store.get("kind") or "",
+                      remedy="Start a keystore, or set BOARD_MCP_TOKEN_STORE="
+                             "encrypted-file and unlock it in Settings → MCP services."
+                      if store.get("problem") else None))
+    seen = cached.get("services") or {}
+    for svc in enabled:
+        name = svc["name"]
+        st = seen.get(name)
+        auth = (svc.get("auth") or {}).get("kind", "none")
+        if st is None:
+            rows.append(f("inspect", f"mcp:service:{name}", "skipped",
+                          f"whether {name} can be handed to a run now",
+                          "the gateway has not been read since the board started"))
+            continue
+        why = usable(name, auth, {"running": alive, "services": seen})
+        drift = sorted((st.get("drift") or {}).keys())
+        if drift:
+            why = (why + "; " if why else "") + \
+                f"tools changed upstream and are withheld: {', '.join(drift)}"
+        rows.append(f("inspect", f"mcp:service:{name}", "failed" if why else "passed",
+                      f"whether {name} can be handed to a run now",
+                      why or f"usable · {auth} · "
+                             f"{len(svc.get('tools') or {})} approved tools",
+                      remedy="Sign in, store its key, or review its changed tools "
+                             "in Settings → MCP services." if why else None))
+    return rows
+
+
 # ── per-run grants ───────────────────────────────────────────────────
 def _adapter_mcp(harness: str) -> dict:
     """What the harness declares about MCP: whether it can be handed gateway
@@ -362,6 +450,27 @@ def with_context(context: str, found: dict | None) -> str:
     if not block:
         return context
     return f"{context}\n\n{block}" if context else block
+
+
+def calls(agent_id: str, limit: int = 200) -> list[dict]:
+    """One run's MCP calls as the gateway recorded them, newest last:
+    scrubbed and bounded at the source, read here as they are."""
+    if not re.match(r"^[A-Za-z0-9._-]{1,128}$", agent_id or ""):
+        return []
+    try:
+        lines = (root() / "calls" / f"{agent_id}.jsonl").read_text(
+            encoding="utf-8").splitlines()[-limit:]
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(item, dict):
+            out.append(item)
+    return out
 
 
 def _runs_dir() -> Path:

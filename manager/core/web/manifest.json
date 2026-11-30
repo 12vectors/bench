@@ -286,8 +286,8 @@
    "type": "text/javascript; charset=utf-8"
   },
   "views/attention.js": {
-   "bytes": 19680,
-   "sha256": "f392666075e912977a8dd7037becf52f8af41abadceba1a54119e3ff7dde10f6",
+   "bytes": 19746,
+   "sha256": "fbc4019de4e02a1f556506493b6dbf6399d5bd456c0f02378f4782eb06e77db6",
    "type": "text/javascript; charset=utf-8"
   },
   "views/board.js": {
@@ -346,8 +346,8 @@
    "type": "text/javascript; charset=utf-8"
   },
   "views/focus.js": {
-   "bytes": 18127,
-   "sha256": "5cb9b4ae751ccc0f4059c0749658b036ebead8947379d93f79dcb260c09fe277",
+   "bytes": 18154,
+   "sha256": "675c92ea06ed0e8f3557bc7a918f14976dfa95ab9fee83b786dfda0118893507",
    "type": "text/javascript; charset=utf-8"
   },
   "views/frame.js": {
@@ -376,13 +376,13 @@
    "type": "text/javascript; charset=utf-8"
   },
   "views/profile.js": {
-   "bytes": 25510,
-   "sha256": "730d0a312223eb94d1d8017028c4c3099187125eda8acefe1f15cf0eb9fdf910",
+   "bytes": 28407,
+   "sha256": "c5abea34d69f7ce2f1e2cd10b2ea2b4d502bf3c7fc90cc114a21f0340e13456a",
    "type": "text/javascript; charset=utf-8"
   },
   "views/progress.js": {
-   "bytes": 29684,
-   "sha256": "0fb2fd4de4e21fae1c7c979358bd2424ff575934309b518898436d5bd480e1c9",
+   "bytes": 29894,
+   "sha256": "9eba1b009bfeabb6b7a829429b3e82c9be253171c9b1df1045a7752a7b25e4f3",
    "type": "text/javascript; charset=utf-8"
   },
   "views/readiness.js": {
@@ -431,8 +431,8 @@
    "type": "text/javascript; charset=utf-8"
   },
   "views/settings/mcp.js": {
-   "bytes": 26002,
-   "sha256": "9ca71e9949a37e6d12397fbe9cf0b5184d1dc22dddfd26365c6d9b243425a41a",
+   "bytes": 27428,
+   "sha256": "b031474430fbb1b110cdc1dc033e42f3cf4cf11500a3e33940f9a7bcfa6747ae",
    "type": "text/javascript; charset=utf-8"
   },
   "views/settings/overview.js": {

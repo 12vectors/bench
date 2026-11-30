@@ -287,6 +287,33 @@ class Gateway(unittest.TestCase):
         seen = self.agent("notes", "run-1", [["get_note", {"id": "1"}]])
         self.assertEqual(seen["tools"], [])
         self.assertIn("tool-changed", seen["get_note"]["text"])
+        # the drift is reported on the service, for Settings and the inbox,
+        # against the definitions the operator approved
+        self.services["notes"]["approved"] = {"get_note": tools["get_note"]}
+        (self.state / "gateway.json").write_text(
+            json.dumps({"v": 1, "services": self.services}))
+        self.agent("notes", "run-1")
+        _, status = self.control("status")
+        self.assertEqual(status["services"]["notes"]["drift"], {"get_note": "changed"})
+        self.assertIn("lastOk", status["services"]["notes"])
+        # re-approving the new definition clears it
+        self.services["notes"]["approved"] = {"get_note": self.approved("notes")["get_note"]}
+        (self.state / "gateway.json").write_text(
+            json.dumps({"v": 1, "services": self.services}))
+        _, status = self.control("status")
+        self.assertNotIn("drift", status["services"]["notes"])
+
+    def test_an_unreachable_service_is_reported(self):
+        port = self.service("notes", "open")
+        self.services["notes"]["url"] = f"http://127.0.0.1:{_port()}/mcp"
+        (self.state / "gateway.json").write_text(
+            json.dumps({"v": 1, "services": self.services}))
+        self.gateway()
+        code, _ = self.control("tools/notes")
+        self.assertEqual(code, 502)
+        _, status = self.control("status")
+        self.assertEqual(status["services"]["notes"]["lastError"]["code"], "unreachable")
+        self.assertTrue(port)
 
     def test_an_api_key_is_held_by_the_gateway(self):
         self.service("notes", "key", auth={"kind": "header", "header": "X-Key"})

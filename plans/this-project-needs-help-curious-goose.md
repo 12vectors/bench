@@ -1,5 +1,250 @@
 # MCP services for bench agents: registry, OAuth, gateway and prompt manifest
 
+# Round 2 — finishing it (tiers 1 and 2)
+
+## Context
+
+Round 1 (commits `9ddd6e8`, `3abb93c`) built the gateway, the registry, OAuth,
+the Settings screen and launch wiring, and proved one real agent call end to
+end. What it left out makes the feature feel unfinished:
+
+- Bench's own "what may this run do" surfaces don't mention MCP: the ⚿ launch
+  check, Focus, and the Configuration check (doctor).
+- A token that stops renewing, or a tool whose definition drifted, is
+  discovered only by opening the service.
+- `stop.sh` will stop a board whose runs hold gateway grants.
+- There is no browser case and no opt-in real-agent probe.
+- The gateway opens a fresh upstream session for every call.
+- stdio services can't be registered at all: the registry only accepts
+  `http|sse`.
+
+The user chose **tier 1 (visibility and integration) plus tier 2 (session
+pooling, stdio)**. Out of scope this round:
+
+- the card-level `tool, required: mcp …` requirement;
+- opencode verification, because opencode isn't installed in this container.
+
+Both stay listed as deferred.
+
+## A. Make a run's MCP access visible (tier 1)
+
+Model everything on how the handbook is shown, task 203:
+`handbook.attach` puts `found.handbook` on the manifest, and
+`web/views/profile.js` `handbookPanel()` draws it in the ⚿ sheet and Focus.
+
+1. **⚿ launch check.** In `routes.get_profile` (`routes.py:650`), after
+   `handbook.attach`, call `mcpservice.attach(found, intent)`. It is a read:
+   `plan()` reads the registry and the cached gateway status, and pins nothing.
+   - Add `"mcp"` to what `profiles.public` keeps, if it isn't already
+     (`profiles.py:3304`).
+   - In `profile.js`, add `mcpPanel(found.mcp, opts)`:
+     - one row, "MCP services", with the role and the count granted, or
+       "none visible to <role>";
+     - a fold listing each service and its tools, with read/write and the
+       name the agent will call;
+     - the services left out, with their reasons.
+   - Draw it after `handbookPanel` in both the ⚿ sheet and Focus.
+2. **Focus → MCP calls.** `routes.get_manifest` adds `mcpCalls`: the last 50
+   lines of `state/mcp/calls/<agent>.jsonl`, reusing `get_mcp_calls`'s reader
+   (factor it out as `mcpservice.calls(agent, limit)`). Each line shows:
+   time, service, tool, outcome or refusal code, duration and bytes.
+   - The argument preview stays folded.
+   - A run that was granted nothing says nothing.
+   - A run that was granted services but made no calls says "no MCP calls".
+3. **Gateway reports drift and health per service.** In `mcpgateway/app.py`,
+   `service_status` gains:
+   - `drift`: the tool names withheld as `tool-changed`, recorded whenever
+     `on_list_tools` withholds a tool or `on_call_tool` refuses one, and
+     cleared when the registry's approved hash matches again on reload;
+   - `lastOk` and `lastError`: from the most recent upstream session, with
+     `upstream.describe()` text that has been scrubbed.
+
+   The Settings row (`web/views/settings/mcp.js`) then shows:
+   - a `Tools changed` warn badge with **Review tools**, which opens the
+     existing detail editor (it already shows drift and re-approves on
+     save);
+   - `Unreachable — <error>` when the last attempt failed.
+4. **Attention inbox.** Add an `_mcp_services()` source to `attention.py`
+   from `mcpservice.status()` (cached; no probe).
+   - An enabled OAuth service with `signedIn` false or a `refreshError`
+     becomes item `mcp:<name>`, kind `mcp-service`.
+   - A service with drift becomes the same item, with the drift as its
+     transition key.
+   - Add one state, `needs-attention` ("Needs you in Settings"), to
+     `STATES`, `NOTABLE` and the labels. It is unread until acknowledged,
+     and opens `/settings/mcp`.
+   - Its transition key is `signin:<refreshError hash>` or
+     `drift:<sorted names>`, so a new failure is unread again.
+   - It is never marked gone while the gateway can't be read (the existing
+     rule for an unreadable source).
+5. **Configuration check (doctor).** Add `_mcp_findings()` to `inspect()`.
+   It is static: it reads the registry, the runtime stamp and the cached
+   status, and starts nothing. It produces:
+   - one row each for the registry (valid or invalid, with
+     `mcppolicy.read()` problems), the runtime (`not installed` or
+     `out of date` → `deferred` with a remedy), the token store, and the
+     gateway (running, or not running → `skipped` when no service is
+     enabled);
+   - one row per enabled service: its auth state, and its drift.
+
+   In `_conformance_rows` (doctor.py:914), for both harnesses, call
+   `describe` with a fixture `AGENT_MCP` grant and check that:
+   - every server URL is the loopback gateway;
+   - claude has `strict: true` and its allow rules equal the granted tools;
+   - opencode reports `mcp-isolation` as `deferred` (unsupported), never
+     `passed`.
+
+   `doctor._describe` sets `AGENT_MCP` the way `agents.launch` does.
+6. **`stop.sh`.** The board's probe answer (`/api/state` or whatever
+   `stop.sh:45` reads) adds `mcpGrants`, the live grant count from
+   `mcpservice`.
+   - `stop.sh` refuses while it is greater than 0, unless `--force`, naming
+     the runs.
+   - With `--force`, it leaves the gateway running, as now, because running
+     agents keep access.
+
+## B. Gateway depth (tier 2)
+
+7. **Per-run upstream session pooling** (`mcpgateway/upstream.py`, a new
+   `pool.py`).
+   - Key each session by `(grant token hash, service, service fingerprint)`.
+     The fingerprint is a hash of url, transport, auth kind, and command/env
+     names for stdio.
+   - Each pooled session runs in its own task, which enters
+     `async with Client(...)` and waits on a close event, so anyio cancel
+     scopes stay in their owning task. Callers use the client from request
+     tasks.
+   - It is closed:
+     - after `BOARD_MCP_IDLE` seconds idle (default 300; a new `.env.example`
+       key, passed as `--idle`);
+     - when the grant file disappears or expires (checked on a 15 s beat and
+       on each use);
+     - when the registry fingerprint changes;
+     - when the gateway stops.
+   - Bearer freshness: HTTP sessions must not freeze the token in headers.
+     `_headers` for OAuth is replaced by an `httpx.Auth` that reads the
+     current access token from the store on each request, so proactive
+     renewal applies to open sessions. API keys stay static headers.
+   - Broken session: on a transport error or upstream 401, drop the entry and
+     retry the call once on a fresh session. A second failure is
+     `upstream-error` or `sign-in-needed`, as today.
+   - Bounds: at most 4 pooled sessions per run and 64 in total. The oldest
+     idle session is evicted first.
+   - The admin `/control/tools/<svc>` keeps using a one-shot session (no
+     grant).
+8. **stdio services.**
+   - **Registry** (`mcppolicy.py`): add `transport: "stdio"` with
+     - `command`: argv list, executable absolute or on PATH. The same checks
+       as a profile command grant (no shell metacharacters, no `..`, no
+       relative path); reuse `profiles`' argv validator if it is importable
+       at L2, else a small local one with the same rules.
+     - `env`: a map of `NAME → {"secret": "<key>"}` or a literal non-secret
+       value. A credential-shaped literal is refused (`redact` patterns),
+       like preview config.
+     - No `url`.
+     - `auth`: `none` or `env-secret`.
+   - **Gateway** (`upstream._transport`): `stdio_client(StdioServerParameters
+     (command, args, env, cwd=<state>/mcp/stdio/<svc>))`.
+     - The environment is a minimal base (PATH, HOME → that cwd, LANG) plus
+       the resolved secrets from the token store.
+     - It never inherits the gateway's environment, so no
+       `BENCH_MCP_PASSPHRASE` or admin token leaks.
+     - stderr goes to `<state>/mcp/stdio/<svc>.log`, scrubbed when served.
+     - Pooling (7) matters most here: one process per (run, service), killed
+       when the session closes.
+   - **Settings Add form**: a transport selector (HTTP / SSE / stdio).
+     - stdio shows a command field (one argv per line, or a shell-quoted
+       line split with `shlex` and shown back as argv) and an env table
+       (name, value or "secret").
+     - Discover for stdio starts it once through `/control/discover` with
+       `command` and lists its tools; no OAuth.
+     - The page says plainly that **stdio runs a program on this machine,
+       inside the gateway's environment, with no sandbox**, and save needs
+       that acknowledged (`acknowledge: ["runs-program"]`), following the
+       preview config's call-out pattern.
+   - **Status**: a stdio service is usable when its secrets are stored; it
+     has no sign-in state.
+
+## C. Tests and probe
+
+- **Unit tests (stdlib):**
+  - `test_mcp_policy.py`: stdio validation (argv rules, refused literals,
+    secret refs, acknowledgement); the attention item's transitions; the
+    `stop.sh` grant count; `profile.js`/Focus payload shapes via
+    `get_profile` and `get_manifest`.
+  - `test_doctor*`: MCP rows are static (no process started), and the
+    conformance rows for both adapters.
+- **Gateway tests** (`test_mcp_gateway.py`, runtime present):
+  - two calls in one run reuse one upstream session, which the fixture
+    counts per `initialize`;
+  - revoke closes it;
+  - idle close;
+  - a token renewed mid-session is used on the next call;
+  - a broken session is retried once;
+  - a stdio fixture (add `kind=stdio` to `tests/fixtures/mcp/servers.py`)
+    is listed, called and audited;
+  - its environment lacks the gateway's secrets (the fixture echoes
+    `os.environ` keys through a tool);
+  - drift and `lastError` appear in status.
+- **Browser case** `verify/browser_cases/case_mcp_services.py`, against the
+  OAuth fixture and a stdio fixture, at 1280 and 390 px in both themes:
+  - the list;
+  - + Add for HTTP, including discover, sign-in popup and callback, tools,
+    roles and enable;
+  - + Add for stdio, including the acknowledgement;
+  - the drift badge and Review tools;
+  - the ⚿ sheet showing MCP services.
+- **Probe** `develop/mcp-probe.py`. It prints its plan and launches nothing
+  without `--approve-real-agent`. On a disposable fixture service with a read
+  tool and a write tool, it launches the installed Claude through the
+  adapter's real `run` with a reviewer grant and reads the verdict off the
+  gateway audit:
+  - the read tool was called;
+  - the write tool is absent;
+  - no other MCP server appeared;
+  - the token is not in the log.
+
+## D. Docs and accounting
+
+- `AGENTS.md` "MCP services": add these subsections:
+  - stdio, with its trust note;
+  - pooling and `BOARD_MCP_IDLE`;
+  - where a run's access is shown (⚿, Focus, doctor, inbox);
+  - stop.sh.
+- `.env.example`: `BOARD_MCP_IDLE`.
+- Update these accounting lists:
+  - the asset manifest (`assets.py --write`);
+  - `web-imports.json` edges, if new imports;
+  - the routes snapshot, if any route is added (none planned: everything
+    rides existing routes);
+  - `test_records_adoption` for new writers.
+- Commit in three pieces: A, B (pooling), B (stdio) + C + D. Push to
+  `claude/epic-ritchie-n6lhx3`.
+
+## Verification (round 2)
+
+- **Suites:**
+  - `python3 -m unittest tests.test_mcp_policy tests.test_mcp_gateway_static
+    tests.test_adapter_mcp_isolation tests.test_architecture
+    tests.test_http_routes tests.test_doctor* tests.test_attention`;
+  - `BENCH_MCP_TEST_PYTHON=<runtime>/bin/python python3 -m unittest
+    tests.test_mcp_gateway`;
+  - then the full suite. The known environmental failures (rsync, IPv6,
+    gate_compare at HEAD~1) are expected.
+- **Live check**, on a board on a spare port with the encrypted-file store:
+  - add the OAuth fixture and a stdio fixture through the page;
+  - open a card's ⚿ (review intent), which shows both;
+  - launch the real Claude adapter `run` with a reviewer grant and make two
+    calls; the fixture logs one `initialize`, and Focus lists the two calls;
+  - change a fixture tool's description: the row shows `Tools changed` and
+    the inbox shows an item;
+  - `stop.sh` refuses while the grant is live;
+  - clean up the live state afterwards.
+
+---
+
+# Round 1 — original design (built)
+
 ## Context
 
 Bench launches headless coding agents (Claude, opencode) under a resolved

@@ -675,6 +675,10 @@ def get_profile(req) -> None:
         # brain/ and held for no pin
         handbook.attach(found, intent, preview=True,
                         card=name if intent == "review" and pinned else None)
+        # the MCP services this launch would be granted, and what it would
+        # leave out and why — the registry and the gateway's cached status,
+        # read; nothing is issued
+        mcpservice.attach(found, intent)
         req.reply(200, {"profile": profiles.public(found),
                         "policy": policy_payload()})
     except (ValueError, OSError) as exc:
@@ -696,6 +700,11 @@ def get_manifest(req) -> None:
                         # what the handbook reads today, apart from what the
                         # run was given (task 203)
                         "handbookNow": handbook.agent_now(),
+                        # what the run actually called through the gateway
+                        # (the gateway's audit, scrubbed at the source)
+                        "mcpCalls": (mcpservice.calls(agent_id, 50)
+                                     if (frozen.get("mcp") or {}).get("services")
+                                     else None),
                         "policy": policy_payload()})
 
 
@@ -2448,17 +2457,7 @@ def get_mcp_calls(req) -> None:
     if not re.match(r"^[A-Za-z0-9._-]{1,128}$", agent or ""):
         req.reply(400, {"error": "name a run"})
         return
-    path = mcpservice.root() / "calls" / f"{agent}.jsonl"
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()[-200:]
-    except OSError:
-        lines = []
-    calls = []
-    for line in lines:
-        try:
-            calls.append(json.loads(line))
-        except ValueError:
-            continue
+    calls = mcpservice.calls(agent, 200)
     req.reply(200, {"agent": agent, "calls": calls})
 
 

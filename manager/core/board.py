@@ -167,6 +167,10 @@ def wire() -> None:
     # frame announces a change; `state` only calls what it is handed
     if attention.wake not in state.BROADCAST_HOOKS:
         state.BROADCAST_HOOKS.append(attention.wake)
+    # the Configuration check's MCP rows: `doctor` sits below the gateway's
+    # supervisor and may not import it, so the reading is handed to it
+    if mcpservice.doctor_findings not in doctor.INSPECT_HOOKS:
+        doctor.INSPECT_HOOKS.append(mcpservice.doctor_findings)
 
 
 def refuse_broken_layout() -> None:

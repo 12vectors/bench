@@ -115,10 +115,30 @@ function gatewayPanel(m) {
       `<code>manager/local/state/mcp/runtime/</code>. Bench core never imports them.</p>`));
 }
 
+/* What the gateway last saw of a service, beyond sign-in: approved tools
+   whose definition changed (withheld from every run until reviewed again)
+   and whether the last attempt to reach it failed. Both are observations,
+   made when a run or this page last asked; nothing probes for them. */
+function healthNotes(svc, gw) {
+  const st = ((gw && gw.services) || {})[svc.name] || {};
+  const out = [];
+  const drift = Object.keys(st.drift || {});
+  if (drift.length)
+    out.push(`<span class="sbadge warn">Tools changed — withheld until reviewed</span> ` +
+      `<button class="sb link" data-mcpact="review" data-mcpname="${esc(svc.name)}">` +
+      `Review tools<span class="sronly"> of ${esc(svc.name)}: ${esc(drift.join(', '))}</span></button>`);
+  if (st.lastError && (!st.lastOk || st.lastError.at > st.lastOk))
+    out.push(`<span class="sbadge warn">${st.lastError.code === 'sign-in-needed'
+      ? 'Sign-in needed' : 'Unreachable'}</span> ` +
+      `<span class="shelp">${esc(st.lastError.detail || '')}</span>`);
+  return out.length ? `<span class="shelp mcphealth">${out.join(' ')}</span>` : '';
+}
+
 /* ── the list ──────────────────────────────────────────────────────── */
 function serviceRow(svc, m) {
   const [auth, word] = authWords(svc, m.gateway);
   const expiry = expiryWords(svc, m.gateway);
+  const health = healthNotes(svc, m.gateway);
   const armKey = `enable:${svc.name}`;
   const armed = S.mcpArmed === armKey;
   const next = !svc.enabled;
@@ -129,7 +149,7 @@ function serviceRow(svc, m) {
     `<span class="sval"><span class="mono">${esc(svc.url)}</span>` +
     `<span class="shelp"><span class="sw ${esc(word)}">${esc(auth)}</span>` +
     (expiry ? ` ${esc(expiry)}` : '') + ` · ${tools} tool${tools === 1 ? '' : 's'}</span>` +
-    `<span class="shelp">${roleChips(svc, m.roles)}</span></span>` +
+    `<span class="shelp">${roleChips(svc, m.roles)}</span>${health}</span>` +
     `<span class="acts">` +
     `<button class="sb${armed ? ' armed' : ''}" data-mcpact="enable" data-mcpname="${esc(svc.name)}" ` +
     `role="switch" aria-checked="${svc.enabled ? 'true' : 'false'}" ` +
@@ -404,6 +424,11 @@ async function act(btn) {
   if (what === 'rediscover') { S.mcpAdd.discover = null; rerender(); return; }
   if (what === 'open') {
     S.mcpOpen = S.mcpOpen === name ? null : name; S.mcpEdit = null; rerender(); return;
+  }
+  if (what === 'review') {
+    // open the service with its live tools beside the approved ones: the
+    // changed tools are marked there, and saving approves them again
+    S.mcpOpen = name; S.mcpEdit = null; rerender(); await inspect(name); return;
   }
   if (what === 'install') {
     if (!arm('install')) return;

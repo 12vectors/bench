@@ -33,6 +33,7 @@ from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 
 import upstream
 from gwstate import NAME_RE, State, definition_hash
+from scrub import scrub
 from store import StoreUnavailable, open_store
 
 VERSION = "1"
@@ -52,6 +53,11 @@ class Gateway:
         self.store = None
         self.store_problem = None
         self.oauth = None            # set by oauth.attach (phase 4)
+        # per service: approved tools whose live definition differs from
+        # the approved one ("changed") or that the service no longer lists
+        # ("missing"), as last observed; and the last upstream outcome
+        self.drift: dict[str, dict[str, tuple[str, str]]] = {}
+        self.health: dict[str, dict] = {}
         self.open_store(passphrase)
 
     def open_store(self, passphrase: str = "") -> None:
@@ -68,9 +74,40 @@ class Gateway:
 
     @contextlib.asynccontextmanager
     async def upstream(self, name: str, svc: dict):
-        async with upstream.session(name, svc, self.store,
-                                    self._auth_for(name, svc)) as client:
-            yield client
+        try:
+            async with upstream.session(name, svc, self.store,
+                                        self._auth_for(name, svc)) as client:
+                yield client
+        except Exception as exc:
+            self.note_error(name, exc)
+            raise
+        else:
+            self.note_ok(name)
+
+    def note_ok(self, name: str) -> None:
+        held = self.health.setdefault(name, {})
+        held["lastOk"] = round(time.time(), 3)
+        held.pop("lastError", None)
+
+    def note_error(self, name: str, exc: BaseException) -> None:
+        held = self.health.setdefault(name, {})
+        held["lastError"] = {"at": round(time.time(), 3),
+                             "detail": scrub(upstream.describe(exc))[:300],
+                             "code": "sign-in-needed" if upstream.sign_in_needed(exc)
+                             else "unreachable"}
+
+    def observe(self, name: str, svc: dict, tools) -> None:
+        """Compare a live tool list with the definitions the operator
+        approved, and remember which approved tools have drifted."""
+        approved = svc.get("approved") if isinstance(svc.get("approved"), dict) else {}
+        live = {t.name: definition_hash(upstream.tool_dict(t)) for t in tools}
+        found = {}
+        for tool, sha in approved.items():
+            if tool not in live:
+                found[tool] = ("missing", sha)
+            elif live[tool] != sha:
+                found[tool] = ("changed", sha)
+        self.drift[name] = found
 
     # ── the agent-facing MCP server ─────────────────────────────────
     async def on_list_tools(self, ctx, params) -> types.ListToolsResult:
@@ -81,6 +118,7 @@ class Gateway:
             return types.ListToolsResult(tools=[])
         async with self.upstream(name, svc) as client:
             tools = await upstream.list_all_tools(client)
+        self.observe(name, svc, tools)
         out = []
         for tool in tools:
             approved = allowed.get(tool.name)
@@ -117,7 +155,9 @@ class Gateway:
         started = time.monotonic()
         try:
             async with self.upstream(name, svc) as client:
-                current = {t.name: t for t in await upstream.list_all_tools(client)}
+                listed = await upstream.list_all_tools(client)
+                self.observe(name, svc, listed)
+                current = {t.name: t for t in listed}
                 found = current.get(tool)
                 if found is None or definition_hash(upstream.tool_dict(found)) != approved:
                     return self._refuse(grant, name, tool, "tool-changed",
@@ -211,6 +251,7 @@ class Gateway:
                 async with self.upstream(name, svc) as client:
                     found = await upstream.list_all_tools(client)
                     instructions = getattr(client, "instructions", None)
+                self.observe(name, svc, found)
             except Exception as exc:  # noqa: BLE001
                 if upstream.sign_in_needed(exc):
                     return JSONResponse({"error": upstream.describe(exc),
@@ -281,4 +322,12 @@ class Gateway:
             out["credential"] = bool(self.store and (self.store.get(name) or {}).get("apiKey"))
         if auth == "oauth" and self.oauth is not None:
             out.update(self.oauth.status(name))
+        # drift as last observed, kept only for tools still approved (an
+        # operator's re-approval clears it at the next reload of the config)
+        approved = svc.get("approved") if isinstance(svc.get("approved"), dict) else {}
+        drift = {t: why for t, (why, sha) in (self.drift.get(name) or {}).items()
+                 if approved.get(t) == sha}
+        if drift:
+            out["drift"] = dict(sorted(drift.items()))
+        out.update(self.health.get(name) or {})
         return out
