@@ -16,8 +16,8 @@
    "type": "text/javascript; charset=utf-8"
   },
   "board.css": {
-   "bytes": 171121,
-   "sha256": "a5a26d83f0d8f4e56adf9b9b134ee50e7477d085dd8239faeed59db76f328d37",
+   "bytes": 171271,
+   "sha256": "2a48a67607a951da177a014fc9005d75a73dc7133e6c9f96a5db1be49454b69f",
    "type": "text/css; charset=utf-8"
   },
   "fonts/-F63fjptAgt5VM-kVkqdyU8n1i8q131nj-o.woff2": {
@@ -431,8 +431,8 @@
    "type": "text/javascript; charset=utf-8"
   },
   "views/settings/mcp.js": {
-   "bytes": 27428,
-   "sha256": "b031474430fbb1b110cdc1dc033e42f3cf4cf11500a3e33940f9a7bcfa6747ae",
+   "bytes": 35561,
+   "sha256": "a41c36a0e9dd4d5585ca83c5593adf80c6295dd39faed780266b01912b7a1903",
    "type": "text/javascript; charset=utf-8"
   },
   "views/settings/overview.js": {

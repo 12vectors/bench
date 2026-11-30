@@ -914,6 +914,8 @@
   /* the editor: four steps, each its own button, and a field error that
      names its field */
   .s-edit{display:flex;flex-direction:column;gap:14px}
+  /* a secret typed in a multi-line field is masked like a password field */
+  .s-edit textarea.secret{-webkit-text-security:disc;text-security:disc}
   .s-edit .frow{display:flex;flex-direction:column;gap:6px;min-width:0}
   .s-edit label{font-size:13.5px;font-weight:500;color:var(--s-ink)}
   .s-edit input[type=text],.s-edit input[type=number],.s-edit input[type=url],

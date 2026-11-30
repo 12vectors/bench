@@ -10,6 +10,9 @@ and `set_enabled`, each held to the revision the page read.
     {"v": 1, "services": [{
         "name": "github", "url": "https://api.example.com/mcp",
         "transport": "http" | "sse",
+          — or "transport": "stdio", "command": ["server", "--flag"],
+            "env": {"NAME": "literal" | {"secret": true}},
+            "acknowledged": ["runs-program"]   (no url; auth none)
         "auth": {"kind": "oauth", "scopes": [...], "issuer": ..., "tokenEndpoint": ...,
                  "resource": ..., "registration": "dynamic"}
               | {"kind": "header", "header": "Authorization", "prefix": "Bearer"}
@@ -60,7 +63,21 @@ ROLES: dict[str, tuple[str, tuple[str, ...], bool]] = {
     "brain": ("Brain / knowledge", ("brain",), True),
 }
 AUTH_KINDS = ("oauth", "header", "none")
-TRANSPORTS = ("http", "sse")
+TRANSPORTS = ("http", "sse", "stdio")
+# a stdio service runs a program on this machine: saving one needs that
+# acknowledged, as a preview's risky configuration does
+STDIO_ACK = "runs-program"
+ENV_RE = re.compile(r"^[A-Z_][A-Z0-9_]{0,63}$")
+# names a stdio service's environment may not set: what decides which code
+# runs, and bench's own variables
+ENV_REFUSED = re.compile(r"^(PATH|HOME|SHELL|IFS|LD_.*|DYLD_.*|PYTHON(PATH|HOME|STARTUP)"
+                         r"|NODE_OPTIONS|NODE_PATH|PERL5LIB|PERL5OPT|RUBYOPT|RUBYLIB"
+                         r"|BASH_ENV|ENV|BENCH_.*|BOARD_.*|AGENT_.*)$")
+# a stdio service is a program, not a shell line
+SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh", "pwsh",
+          "powershell", "cmd", "cmd.exe"}
+MAX_ARGS = 32
+MAX_ENV = 32
 EFFECTS = ("read", "write")
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 TOOL_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
@@ -176,9 +193,15 @@ def validate_service(svc: dict, at: str = "service") -> list[dict]:
     if not isinstance(name, str) or not NAME_RE.match(name):
         no("name", "name", "a name is lower-case letters, digits, - and _, "
                            "starting with a letter or digit, at most 48")
-    url = svc.get("url")
+    if svc.get("transport") == "stdio":
+        problems.extend(_validate_stdio(svc, no))
+        url = None
+    else:
+        url = svc.get("url")
     parsed = urlparse(url) if isinstance(url, str) else None
-    if parsed is None or not parsed.netloc or "@" in parsed.netloc:
+    if svc.get("transport") == "stdio":
+        pass
+    elif parsed is None or not parsed.netloc or "@" in parsed.netloc:
         no("url", "url", "a service URL is absolute, with no credentials in it")
     elif parsed.scheme != "https" and not (
             parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost", "::1")):
@@ -241,6 +264,73 @@ def validate_service(svc: dict, at: str = "service") -> list[dict]:
     return problems
 
 
+def _validate_stdio(svc: dict, no) -> list[dict]:
+    """A stdio service: one program and its arguments, run with no shell,
+    an environment of its own (literals, and secrets named for the token
+    store), and an acknowledgement that it runs on this machine. Problems
+    are reported through `no`; nothing is returned."""
+    if "url" in svc:
+        no("url", "url", "a stdio service has no URL: it is a program bench starts")
+    command = svc.get("command")
+    if not isinstance(command, list) or not 1 <= len(command) <= MAX_ARGS or not all(
+            isinstance(a, str) and a and len(a) <= 512 and not re.search(r"[\x00-\x1f\x7f]", a)
+            for a in command):
+        no("command", "command", f"the command is a list of 1–{MAX_ARGS} arguments, "
+                                  "each non-empty text with no control characters")
+    else:
+        program = command[0]
+        base = program.rsplit("/", 1)[-1]
+        if "/" in program and not program.startswith("/"):
+            no("command", "command", "the program is named on PATH or by an absolute "
+                                     "path, never a relative one")
+        elif ".." in program.split("/"):
+            no("command", "command", "the program's path may not climb with ..")
+        elif not program.startswith("/") and not re.match(r"^[A-Za-z0-9._+-]{1,128}$", program):
+            no("command", "command", "a program named on PATH is letters, digits, . _ + and -")
+        if base.lower() in SHELLS:
+            no("command", "command", "a stdio service is a program, not a shell line: "
+                                     "name the server's own executable")
+        if any(redact.looks_secret(a) for a in command):
+            no("command", "command", "an argument looks like a credential — "
+                                     "pass it as a secret in env instead")
+    env = svc.get("env", {})
+    if not isinstance(env, dict) or len(env) > MAX_ENV:
+        no("env", "env", f"env is an object of at most {MAX_ENV} variables")
+    else:
+        for name, value in env.items():
+            field = f"env.{name}"
+            if not ENV_RE.match(str(name)):
+                no("env", field, "a variable name is upper-case letters, digits and _")
+            elif ENV_REFUSED.match(name):
+                no("env", field, f"{name} decides which code runs, or is bench's own; "
+                                 "a service may not set it")
+            elif isinstance(value, dict):
+                if set(value) != {"secret"} or value.get("secret") is not True:
+                    no("env", field, "a secret is {\"secret\": true}; its value is "
+                                     "kept in the token store")
+            elif not isinstance(value, str) or len(value) > 1024 or "\x00" in value:
+                no("env", field, "a value is text of at most 1024 characters")
+            elif redact.looks_secret(value):
+                no("env", field, "this value looks like a credential — store it as a "
+                                 "secret instead")
+    auth = svc.get("auth") or {"kind": "none"}
+    if not isinstance(auth, dict) or auth.get("kind", "none") != "none":
+        no("auth", "auth.kind", "a stdio service signs in through its environment: "
+                                "auth is none, and credentials are secrets in env")
+    acknowledged = svc.get("acknowledged", [])
+    if not isinstance(acknowledged, list) or STDIO_ACK not in acknowledged:
+        no("acknowledged", "acknowledged",
+           "a stdio service runs a program on this machine, inside the gateway's "
+           "environment, with no sandbox — acknowledge it (\"runs-program\") to save")
+    return []
+
+
+def secrets_of(svc: dict) -> list[str]:
+    """The environment variables a stdio service needs from the token store."""
+    env = svc.get("env") if isinstance(svc.get("env"), dict) else {}
+    return sorted(n for n, v in env.items() if isinstance(v, dict) and v.get("secret") is True)
+
+
 def services() -> list[dict]:
     return list(read()["doc"].get("services") or [])
 
@@ -280,6 +370,10 @@ def visible(intent: str, registry: dict | None = None) -> list[dict]:
                                              LIMITS["description"]),
                         "usage": clean(svc.get("usage", ""), LIMITS["usage"]),
                         "auth": (svc.get("auth") or {}).get("kind", "none"),
+                        "transport": svc.get("transport", "http"),
+                        # the secret names a stdio service needs stored —
+                        # names only, never a value
+                        "secrets": secrets_of(svc),
                         "tools": tools})
     return out
 
@@ -291,7 +385,10 @@ def gateway_config(registry: dict | None = None) -> dict:
     out = {}
     for svc in doc.get("services") or []:
         auth = dict(svc.get("auth") or {"kind": "none"})
-        out[svc["name"]] = {"url": svc["url"], "transport": svc.get("transport", "http"),
+        reach = ({"command": list(svc.get("command") or []),
+                  "env": dict(svc.get("env") or {})}
+                 if svc.get("transport") == "stdio" else {"url": svc["url"]})
+        out[svc["name"]] = {**reach, "transport": svc.get("transport", "http"),
                             "enabled": bool(svc.get("enabled")), "auth": auth,
                             # the definitions the operator approved, so the
                             # gateway can say which of them have drifted

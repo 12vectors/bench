@@ -78,6 +78,80 @@ class Registry(Isolated):
             with self.subTest(label):
                 self.assertTrue(mcppolicy.validate_service(entry), label)
 
+    def stdio(self, **overrides):
+        entry = service(transport="stdio", auth={"kind": "none"},
+                        command=["/usr/local/bin/notes-server", "--stdio"],
+                        env={"LOG_LEVEL": "info", "NOTES_TOKEN": {"secret": True}},
+                        acknowledged=["runs-program"])
+        del entry["url"]
+        entry.update(overrides)
+        return entry
+
+    def test_a_stdio_service_is_a_program_with_its_own_environment(self):
+        self.assertEqual(mcppolicy.validate_service(self.stdio()), [])
+        self.assertEqual(mcppolicy.secrets_of(self.stdio()), ["NOTES_TOKEN"])
+        self.assertEqual(mcppolicy.validate_service(self.stdio(command=["notes-server"])), [],
+                         "a program named on PATH")
+
+    def test_stdio_refusals(self):
+        cases = {
+            "relative": self.stdio(command=["./server"]),
+            "climbs": self.stdio(command=["/opt/../bin/server"]),
+            "shell": self.stdio(command=["bash", "-c", "notes-server"]),
+            "shell-path": self.stdio(command=["/bin/sh", "server"]),
+            "empty": self.stdio(command=[]),
+            "control": self.stdio(command=["server", "a\nb"]),
+            "credential-arg": self.stdio(command=["server", "--token", "ghp_abcdefghijklmnopqrstuvwxyz0123456789"]),
+            "env-name": self.stdio(env={"lower": "x"}),
+            "env-path": self.stdio(env={"PATH": "/tmp"}),
+            "env-preload": self.stdio(env={"LD_PRELOAD": "/tmp/x.so"}),
+            "env-bench": self.stdio(env={"BENCH_MCP_PASSPHRASE": "x"}),
+            "env-literal-secret": self.stdio(env={"TOKEN": "ghp_abcdefghijklmnopqrstuvwxyz0123456789"}),
+            "env-secret-shape": self.stdio(env={"TOKEN": {"secret": "value"}}),
+            "auth": self.stdio(auth={"kind": "oauth"}),
+            "unacknowledged": self.stdio(acknowledged=[]),
+            "url": self.stdio(url="https://x.example.com/mcp"),
+        }
+        for label, entry in cases.items():
+            with self.subTest(label):
+                self.assertTrue(mcppolicy.validate_service(entry), label)
+
+    def test_the_gateway_is_told_a_stdio_services_program_and_secret_names_only(self):
+        entry = self.stdio()
+        self.registry(entry)
+        told = mcppolicy.gateway_config()["services"]["notes"]
+        self.assertEqual(told["command"], entry["command"])
+        self.assertEqual(told["env"], {"LOG_LEVEL": "info", "NOTES_TOKEN": {"secret": True}})
+        self.assertNotIn("url", told)
+
+    def test_a_stdio_service_needs_its_secrets_stored_to_be_handed_out(self):
+        self.registry(self.stdio())
+        mcpservice._STATUS.update(at=time.time(), value={
+            "running": True, "services": {"notes": {"secrets": {"NOTES_TOKEN": False}}}})
+        self.addCleanup(mcpservice._STATUS.update, at=0.0, value=None)
+        plan = mcpservice.plan("work", "claude")
+        self.assertEqual(plan["omitted"], [{"name": "notes",
+                                            "why": "secrets not stored: NOTES_TOKEN"}])
+        mcpservice._STATUS["value"]["services"]["notes"]["secrets"]["NOTES_TOKEN"] = True
+        self.assertEqual([s["name"] for s in mcpservice.plan("work", "claude")["services"]],
+                         ["notes"])
+
+    def test_the_page_s_stdio_service_becomes_a_registry_entry(self):
+        import routes
+        body = {"name": "notes", "transport": "stdio", "url": "ignored",
+                "command": ["notes-server", "--stdio"],
+                "env": {"LOG_LEVEL": "info", "NOTES_TOKEN": {"secret": True}},
+                "acknowledged": ["runs-program"], "auth": {"kind": "oauth"},
+                "secrets": {"NOTES_TOKEN": "s3cret"}}
+        entry = routes._mcp_entry(body, None)
+        self.assertNotIn("url", entry)
+        self.assertEqual(entry["auth"], {"kind": "none"})
+        self.assertEqual(mcppolicy.validate_service(entry), [])
+        self.assertNotIn("s3cret", json.dumps(entry), "a secret never reaches the registry")
+        # the detail editor sends the stored entry back: it keeps its program
+        again = routes._mcp_entry({"name": "notes", "transport": "stdio"}, entry)
+        self.assertEqual(again["command"], entry["command"])
+
     def test_loopback_http_is_allowed_for_tests(self):
         self.assertEqual(mcppolicy.validate_service(
             service(url="http://127.0.0.1:9999/mcp")), [])

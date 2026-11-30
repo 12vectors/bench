@@ -310,6 +310,55 @@ class Gateway(unittest.TestCase):
         seen = self.agent("notes", "run-1", [["get_note", {"id": "1"}]])
         self.assertEqual(seen["get_note"], {"error": False, "text": "first note"})
 
+    # ── a program on this machine ────────────────────────────────────
+    def stdio_service(self):
+        self.services["notes"] = {
+            "transport": "stdio", "enabled": True, "auth": {"kind": "none"},
+            "command": [PYTHON, "-I", str(SERVERS), "stdio"],
+            "env": {"NOTES_TOKEN": {"secret": True}, "LOG_LEVEL": "info"}}
+        (self.state / "gateway.json").write_text(
+            json.dumps({"v": 1, "services": self.services}))
+
+    def test_a_stdio_service_runs_with_only_what_it_was_given(self):
+        self.stdio_service()
+        self.gateway()
+        code, answer = self.control("tools/notes")
+        self.assertEqual((code, answer["code"]), (409, "sign-in-needed"),
+                         "its secret is not stored, so it is not started")
+        code, stored = self.control("secret/notes", {"env": {"NOTES_TOKEN": "s3cret-fixture"}})
+        self.assertEqual((code, stored["stored"]), (200, ["NOTES_TOKEN"]))
+        _, status = self.control("status")
+        self.assertEqual(status["services"]["notes"]["secrets"], {"NOTES_TOKEN": True})
+        tools = self.approved("notes")
+        self.grant("run-1", {"notes": {t: tools[t] for t in ("get_note", "env_keys", "pid")}})
+        seen = self.agent("notes", "run-1", [["env_keys", {}], ["pid", {}], ["pid", {}],
+                                             ["get_note", {"id": "1"}]])
+        keys = set(seen["env_keys"]["text"].split(","))
+        self.assertTrue({"NOTES_TOKEN", "LOG_LEVEL", "HOME"} <= keys, keys)
+        self.assertFalse(any(k.startswith(("BENCH_", "BOARD_", "AGENT_")) for k in keys),
+                         "nothing of the gateway's own environment is passed on")
+        self.assertEqual(seen["get_note"], {"error": False, "text": "first note"})
+        again = self.agent("notes", "run-1", [["pid", {}]])
+        self.assertEqual(again["pid"]["text"], seen["pid"]["text"],
+                         "one process serves the run's calls")
+        path = self.state / "grants" / f"{hashlib.sha256(b'run-1').hexdigest()}.json"
+        self.grant("run-2", {"notes": {"pid": tools["pid"]}}, agent="card-8-1")
+        path.unlink()                                       # run-1 ended
+        other = self.agent("notes", "run-2", [["pid", {}]])
+        self.assertNotEqual(other["pid"]["text"], seen["pid"]["text"],
+                            "another run gets a process of its own")
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            try:
+                os.kill(int(seen["pid"]["text"]), 0)
+            except OSError:
+                break
+            time.sleep(0.2)
+        else:
+            self.fail("run-1's server process outlived its grant")
+        self.assertTrue((self.state / "stdio" / "notes").is_dir())
+        self.assertNotIn("s3cret-fixture", json.dumps(self.audit()))
+
     def test_a_service_nobody_signed_in_to_says_so(self):
         self.service("notes", "oauth")
         self.gateway()

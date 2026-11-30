@@ -221,6 +221,28 @@ Model everything on how the handbook is shown, task 203:
 - Commit in three pieces: A, B (pooling), B (stdio) + C + D. Push to
   `claude/epic-ritchie-n6lhx3`.
 
+## Status of round 2 (2026-11-30)
+
+**Built and tested:**
+- A1–A6;
+- B7, per-run pooling, with a fresh-token OAuth provider;
+- B8, stdio services: registry, gateway, Settings and secrets;
+- the browser case;
+- `develop/mcp-probe.py`;
+- AGENTS.md.
+
+**Live:** the probe ran once against the installed Claude CLI on haiku. The
+granted read tool was called through the pooled gateway, the write tool was
+absent, `--strict-mcp-config` was in effect, and no token appeared in the
+log or the audit.
+
+**Also fixed:** the gateway runtime is Python 3.10, so it uses the
+`exceptiongroup` backport for `BaseExceptionGroup`.
+
+**Still deferred:**
+- the card-level `tool, required: mcp …` requirement;
+- opencode verification against an installed opencode.
+
 ## Verification (round 2)
 
 - **Suites:**

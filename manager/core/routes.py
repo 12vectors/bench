@@ -2475,6 +2475,19 @@ def _mcp_entry(body: dict, current: dict | None) -> dict:
              "enabled": bool(body.get("enabled", False)),
              "roles": [r for r in body.get("roles") or [] if r in mcppolicy.ROLES],
              "tools": {}}
+    if entry["transport"] == "stdio":
+        # a program bench starts: no URL, and its credentials are secrets
+        # named in env, whose values go to the gateway's token store
+        del entry["url"]
+        entry["auth"] = {"kind": "none"}
+        source = body if "command" in body else (current or {})
+        command = source.get("command")
+        entry["command"] = [str(a) for a in command] if isinstance(command, list) else command
+        env = source.get("env") if isinstance(source.get("env"), dict) else {}
+        entry["env"] = {str(k): ({"secret": True} if isinstance(v, dict) else v)
+                        for k, v in env.items()}
+        ack = body.get("acknowledged", (current or {}).get("acknowledged", []))
+        entry["acknowledged"] = [str(a) for a in ack] if isinstance(ack, list) else ack
     tools = body.get("tools") if isinstance(body.get("tools"), dict) else \
         (current or {}).get("tools") or {}
     for name, item in tools.items():
@@ -2550,6 +2563,19 @@ def post_mcp(req) -> None:
                         result["credentialWhy"] = stored.get("error")
                 else:
                     return
+            secrets = body.get("secrets")
+            if isinstance(secrets, dict) and secrets and entry["transport"] == "stdio":
+                wanted = set(mcppolicy.secrets_of(entry))
+                values = {k: str(v) for k, v in secrets.items()
+                          if k in wanted and isinstance(v, str) and v.strip()}
+                if values:
+                    if not gateway_ready():
+                        return
+                    code, stored = mcpservice.control("POST", f"secret/{name}",
+                                                      {"env": values})
+                    result["credential"] = code == 200
+                    if code != 200:
+                        result["credentialWhy"] = stored.get("error")
             req.reply(200, {"saved": result})
         elif action == "enable":
             result = mcppolicy.set_enabled(name, bool(body.get("enabled")),

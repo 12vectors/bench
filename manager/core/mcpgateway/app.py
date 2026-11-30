@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import re
 import time
 
 import anyio
@@ -78,7 +79,8 @@ class Gateway:
         return None
 
     def _open(self, name: str, svc: dict):
-        return upstream.session(name, svc, self.store, self._auth_for(name, svc))
+        return upstream.session(name, svc, self.store, self._auth_for(name, svc),
+                                workdir=self.state.root / "stdio")
 
     def _fingerprints(self) -> dict:
         return {n: fingerprint(s) for n, s in self.state.services().items()
@@ -89,8 +91,7 @@ class Gateway:
         """A one-shot session, for the board's own requests (listing a
         service's tools for review): no run, so nothing to pool."""
         try:
-            async with upstream.session(name, svc, self.store,
-                                        self._auth_for(name, svc)) as client:
+            async with self._open(name, svc) as client:
                 yield client
         except Exception as exc:
             self.note_error(name, exc)
@@ -318,10 +319,29 @@ class Gateway:
                 self.store.delete(name)
                 return JSONResponse({"ok": True})
             body = await request.json()
-            key = body.get("apiKey") if isinstance(body, dict) else None
+            if not isinstance(body, dict):
+                return JSONResponse({"error": "a JSON object is required"}, status_code=400)
+            held = self.store.get(name) or {}
+            if "env" in body:
+                # a stdio service's secrets, by variable name; an empty value
+                # removes one
+                env = body.get("env")
+                if not isinstance(env, dict) or len(env) > 32 or not all(
+                        re.match(r"^[A-Z_][A-Z0-9_]{0,63}$", str(k)) and isinstance(v, str)
+                        and len(v) <= 8192 for k, v in env.items()):
+                    return JSONResponse({"error": "env is {NAME: value}"}, status_code=400)
+                stored = dict(held.get("env") or {})
+                for k, v in env.items():
+                    if v.strip():
+                        stored[k] = v.strip()
+                    else:
+                        stored.pop(k, None)
+                held["env"] = stored
+                self.store.set(name, held)
+                return JSONResponse({"ok": True, "stored": sorted(stored)})
+            key = body.get("apiKey")
             if not isinstance(key, str) or not key.strip() or len(key) > 8192:
                 return JSONResponse({"error": "apiKey is required"}, status_code=400)
-            held = self.store.get(name) or {}
             held["apiKey"] = key.strip()
             self.store.set(name, held)
             return JSONResponse({"ok": True})
@@ -364,6 +384,10 @@ class Gateway:
         out = {"enabled": bool(svc.get("enabled", True)), "auth": auth}
         if auth == "header":
             out["credential"] = bool(self.store and (self.store.get(name) or {}).get("apiKey"))
+        if svc.get("transport") == "stdio":
+            held = ((self.store.get(name) or {}).get("env") or {}) if self.store else {}
+            out["secrets"] = {k: bool(held.get(k)) for k, v in (svc.get("env") or {}).items()
+                              if isinstance(v, dict)}
         if auth == "oauth" and self.oauth is not None:
             out.update(self.oauth.status(name))
         # drift as last observed, kept only for tools still approved (an

@@ -50,9 +50,21 @@ function rerender() {
 }
 
 /* ── words ──────────────────────────────────────────────────────────── */
+/* The secret names a stdio service needs from the token store. */
+function secretNames(svc) {
+  return Object.entries(svc.env || {}).filter(([, v]) => v && typeof v === 'object').map(([k]) => k).sort();
+}
+
 function authWords(svc, gw) {
   const kind = (svc.auth || {}).kind || 'none';
   const st = ((gw && gw.services) || {})[svc.name] || {};
+  if (svc.transport === 'stdio') {
+    const wanted = secretNames(svc);
+    const missing = wanted.filter(n => !(st.secrets || {})[n]);
+    if (!wanted.length) return ['Program — no secrets', 'configured'];
+    return missing.length ? [`Program — secrets not stored: ${missing.join(', ')}`, 'blocked']
+      : ['Program — secrets stored', 'configured'];
+  }
   if (kind === 'none') return ['None', 'configured'];
   if (kind === 'header') return st.credential ? ['API key — stored', 'configured']
     : ['API key — none stored', 'blocked'];
@@ -146,7 +158,8 @@ function serviceRow(svc, m) {
   return `<div class="srow mcprow" data-mcprow="${esc(svc.name)}">` +
     `<span class="sname"><b>${esc(svc.name)}</b>` +
     (svc.description ? `<span class="shelp">${esc(svc.description)}</span>` : '') + `</span>` +
-    `<span class="sval"><span class="mono">${esc(svc.url)}</span>` +
+    `<span class="sval"><span class="mono">${esc(svc.transport === 'stdio'
+      ? `stdio: ${(svc.command || []).join(' ')}` : svc.url)}</span>` +
     `<span class="shelp"><span class="sw ${esc(word)}">${esc(auth)}</span>` +
     (expiry ? ` ${esc(expiry)}` : '') + ` · ${tools} tool${tools === 1 ? '' : 's'}</span>` +
     `<span class="shelp">${roleChips(svc, m.roles)}</span>${health}</span>` +
@@ -223,6 +236,7 @@ function serviceDetail(svc, m) {
       `${e.roles.includes(r.id) ? ' checked' : ''}> ${esc(r.label)}` +
       `${r.readOnly ? ' <span class="shelp">(reads only)</span>' : ''}</label>`).join(' ') +
     `</fieldset></div>` +
+    (svc.transport === 'stdio' ? stdioDetail(svc, st) : '') +
     `<h3>Tools</h3>${toolRows(e, m)}` +
     `<div class="acts">` +
     `<button class="sb" data-mcpact="inspect" data-mcpname="${esc(svc.name)}">Inspect tools</button>` +
@@ -238,11 +252,66 @@ function serviceDetail(svc, m) {
     `</div>`;
 }
 
+/* A stdio service, opened: the program bench starts (read-only here —
+   remove and add it again to change it), and its secrets, each stored
+   in the gateway's token store and never shown back. */
+function stdioDetail(svc, st) {
+  const names = secretNames(svc);
+  const literals = Object.entries(svc.env || {}).filter(([, v]) => typeof v === 'string');
+  return `<div class="frow"><span class="sname">Program</span>` +
+    `<pre class="mono">${esc((svc.command || []).join('\n'))}</pre>` +
+    `<span class="shelp">Runs on this machine, inside the gateway's environment, with no sandbox. ` +
+    `One process per run, stopped when the run ends or sits idle.</span></div>` +
+    (literals.length ? `<div class="frow"><span class="sname">Environment</span>` +
+      `<pre class="mono">${esc(literals.map(([k, v]) => `${k}=${v}`).join('\n'))}</pre></div>` : '') +
+    (names.length ? `<fieldset class="frow"><legend>Secrets — kept in the token store</legend>` +
+      names.map(n => `<div class="frow"><label for="mcp-sec-${esc(n)}">${esc(n)}` +
+        ` <span class="shelp">${(st.secrets || {})[n] ? 'stored' : 'not stored'}</span></label>` +
+        `<input id="mcp-sec-${esc(n)}" data-mcpsecret="${esc(n)}" type="password" autocomplete="off" ` +
+        `placeholder="${(st.secrets || {})[n] ? 'leave empty to keep it' : 'value'}"></div>`).join('') +
+      `<div class="acts"><button class="sb" data-mcpact="secrets" data-mcpname="${esc(svc.name)}">` +
+      `Store secrets</button></div></fieldset>` : '');
+}
+
+function stdioAddFields(a) {
+  return `<div class="fgrid">` +
+    `<div class="frow"><label for="mcp-add-command">Program and arguments — one per line</label>` +
+    `<textarea id="mcp-add-command" rows="3" placeholder="/usr/local/bin/notes-server&#10;--stdio">` +
+    `${esc(a.command || '')}</textarea><span class="shelp">The first line is the program, named ` +
+    `on PATH or by an absolute path. It is started with no shell.</span></div>` +
+    `<div class="frow"><label for="mcp-add-env">Environment — NAME=value per line</label>` +
+    `<textarea id="mcp-add-env" rows="2" placeholder="LOG_LEVEL=info">${esc(a.env || '')}</textarea>` +
+    `<span class="shelp">Non-secret settings only; a value that looks like a credential is refused.</span></div>` +
+    `<div class="frow"><label for="mcp-add-secrets">Secrets — NAME=value per line</label>` +
+    `<textarea id="mcp-add-secrets" class="secret" rows="2" placeholder="NOTES_TOKEN=…" ` +
+    `autocomplete="off" spellcheck="false"></textarea>` +
+    `<span class="shelp">Sent once to the gateway's token store; the registry keeps only the names.</span></div></div>` +
+    `<label class="cb mcpack"><input type="checkbox" id="mcp-add-ack"${a.ack ? ' checked' : ''}> ` +
+    `<span>I understand this <b>runs a program on this machine</b>, inside the gateway's environment, ` +
+    `with no sandbox.</span></label>` +
+    `<div class="acts"><button class="sb primary" data-mcpact="add-stdio">Save and list its tools</button>` +
+    `<button class="sb link" data-mcpact="cancel-add">Cancel</button></div>` +
+    `<p class="shelp">The service is saved disabled and visible to no role. Listing its tools starts ` +
+    `the program once; then you review its tools and choose who may use it.</p>`;
+}
+
 /* ── + Add ─────────────────────────────────────────────────────────── */
 function addPanel(m) {
   const a = S.mcpAdd;
   if (!a) return '';
   const d = a.discover;
+  const kind = `<fieldset class="frow"><legend>Kind of service</legend>` +
+    `<label class="cb"><input type="radio" name="mcp-add-kind" data-mcpkind="http"` +
+    `${a.transport !== 'stdio' ? ' checked' : ''}${d ? ' disabled' : ''}> A service at a URL</label> ` +
+    `<label class="cb"><input type="radio" name="mcp-add-kind" data-mcpkind="stdio"` +
+    `${a.transport === 'stdio' ? ' checked' : ''}${d ? ' disabled' : ''}> A program on this machine (stdio)</label></fieldset>`;
+  if (a.transport === 'stdio') {
+    return spanel('Add an MCP service', '', `<div class="s-edit">${kind}<div class="fgrid">` +
+      `<div class="frow"><label for="mcp-add-name">Name</label>` +
+      `<input id="mcp-add-name" maxlength="48" placeholder="notes" value="${esc(a.name || '')}">` +
+      `<span class="shelp">Lower-case letters, digits, - and _. Agents see it in tool names.</span></div></div>` +
+      stdioAddFields(a) + `</div>`, 'mcpadd');
+  }
   const step1 = `<div class="fgrid">` +
     `<div class="frow"><label for="mcp-add-name">Name</label>` +
     `<input id="mcp-add-name" maxlength="48" placeholder="github" value="${esc(a.name || '')}"` +
@@ -251,7 +320,7 @@ function addPanel(m) {
     `<div class="frow"><label for="mcp-add-url">Service URL</label>` +
     `<input id="mcp-add-url" type="url" placeholder="https://example.com/mcp" value="${esc(a.url || '')}"` +
     `${d ? ' disabled' : ''}></div></div>`;
-  let body = step1;
+  let body = kind + step1;
   if (!d) {
     body += `<div class="acts"><button class="sb primary" data-mcpact="discover">Discover</button>` +
       `<button class="sb link" data-mcpact="cancel-add">Cancel</button></div>` +
@@ -378,6 +447,9 @@ async function inspect(name) {
   }
   S.mcpOpen = name;
   rerender();
+  // listing the tools is also when the gateway sees drift and reachability:
+  // read its status again so the row says what it found
+  fetchMcp();
 }
 
 function readEdit(name) {
@@ -474,6 +546,44 @@ async function act(btn) {
     await inspect(a.name);
     return;
   }
+  if (what === 'add-stdio') {
+    const a = S.mcpAdd;
+    a.name = $('#mcp-add-name').value.trim();
+    a.command = $('#mcp-add-command').value;
+    a.env = $('#mcp-add-env').value;
+    a.ack = $('#mcp-add-ack').checked;
+    if (!/^[a-z0-9][a-z0-9_-]{0,47}$/.test(a.name)) { toast('name: lower-case letters, digits, - and _', true); return; }
+    if ((S.mcp.services || []).some(s => s.name === a.name)) { toast(`a service is already named ${a.name}`, true); return; }
+    if (!a.ack) { toast('acknowledge that this runs a program on this machine', true); return; }
+    const lines = t => t.split('\n').map(l => l.trim()).filter(Boolean);
+    const pairs = t => Object.fromEntries(lines(t).map(l => { const i = l.indexOf('='); return i < 1 ? [l, ''] : [l.slice(0, i).trim(), l.slice(i + 1)]; }));
+    const literals = pairs(a.env);
+    const secrets = pairs($('#mcp-add-secrets').value);
+    const env = { ...literals };
+    for (const k of Object.keys(secrets)) env[k] = { secret: true };
+    const r = await call('save', { expected: S.mcp.revision, name: a.name, transport: 'stdio',
+                                   command: lines(a.command), env, acknowledged: ['runs-program'],
+                                   auth: { kind: 'none' }, enabled: false, roles: [], tools: {}, secrets });
+    if (!r.ok) { toast(r.data.error || 'not saved', true); return; }
+    S.mcpAdd = null;
+    await fetchMcp();
+    await inspect(a.name);
+    return;
+  }
+  if (what === 'secrets') {
+    const svc = (S.mcp.services || []).find(s => s.name === name);
+    const secrets = {};
+    document.querySelectorAll('[data-mcpsecret]').forEach(i => { if (i.value) secrets[i.dataset.mcpsecret] = i.value; });
+    if (!Object.keys(secrets).length) { toast('type a value to store', true); return; }
+    readEdit(name);
+    const e = editFor(svc);
+    const r = await call('save', { expected: S.mcp.revision, ...svc, description: e.description,
+                                   usage: e.usage, roles: e.roles, tools: e.tools, secrets });
+    toast(r.ok && r.data.saved.credential !== false ? `${name}: secrets stored in the token store`
+      : (r.data.saved || {}).credentialWhy || r.data.error || 'not stored', !(r.ok && r.data.saved.credential !== false));
+    await fetchMcp();
+    return;
+  }
   if (what === 'signin') { await signIn(name); return; }
   if (what === 'signout') {
     const r = await call('signout', { name });
@@ -516,6 +626,24 @@ function wireMcp(render) {
     const keep = () => readEdit(root.dataset.mcpdetail);
     root.addEventListener('input', keep);
     root.addEventListener('change', keep);
+  });
+  // + Add: the kind of service, and what was typed so far, survive a
+  // repaint (secrets are not kept: they are typed again)
+  body.querySelectorAll('[data-mcpkind]').forEach(radio =>
+    radio.addEventListener('change', () => {
+      if (!S.mcpAdd) return;
+      S.mcpAdd.transport = radio.dataset.mcpkind;
+      rerender();
+    }));
+  const add = body.querySelector('.mcpadd');
+  if (add) add.addEventListener('input', ev => {
+    const a = S.mcpAdd, t = ev.target;
+    if (!a || !t || !t.id) return;
+    if (t.id === 'mcp-add-name') a.name = t.value;
+    if (t.id === 'mcp-add-url') a.url = t.value;
+    if (t.id === 'mcp-add-command') a.command = t.value;
+    if (t.id === 'mcp-add-env') a.env = t.value;
+    if (t.id === 'mcp-add-ack') a.ack = t.checked;
   });
 }
 

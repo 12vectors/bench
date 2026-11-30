@@ -365,7 +365,8 @@ def doctor_findings() -> list[dict]:
                           f"whether {name} can be handed to a run now",
                           "the gateway has not been read since the board started"))
             continue
-        why = usable(name, auth, {"running": alive, "services": seen})
+        why = usable(name, auth, {"running": alive, "services": seen},
+                     mcppolicy.secrets_of(svc))
         drift = sorted((st.get("drift") or {}).keys())
         if drift:
             why = (why + "; " if why else "") + \
@@ -395,7 +396,7 @@ def _adapter_mcp(harness: str) -> dict:
     return {"able": able, "toolName": fmt}
 
 
-def usable(name: str, auth: str, gateway: dict) -> str | None:
+def usable(name: str, auth: str, gateway: dict, secrets=()) -> str | None:
     """Why a visible service cannot be handed to a run now, or None."""
     if not gateway.get("running"):
         return "the MCP gateway is not running"
@@ -404,6 +405,10 @@ def usable(name: str, auth: str, gateway: dict) -> str | None:
         return "sign-in needed"
     if auth == "header" and not found.get("credential"):
         return "no API key is stored"
+    stored = found.get("secrets") or {}
+    missing = [n for n in secrets if not stored.get(n)]
+    if missing:
+        return f"secrets not stored: {', '.join(missing)}"
     return None
 
 
@@ -423,7 +428,7 @@ def plan(intent: str, harness: str) -> dict:
         return out
     gateway = status()
     for svc in visible:
-        why = usable(svc["name"], svc["auth"], gateway)
+        why = usable(svc["name"], svc["auth"], gateway, svc.get("secrets") or ())
         if why:
             out["omitted"].append({"name": svc["name"], "why": why})
         else:
