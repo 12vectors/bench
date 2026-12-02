@@ -666,6 +666,24 @@ what the service advertises. A call refused with `403 insufficient_scope`
 records the scope it needed: the row says *a call needs the scope … —
 sign in again*, and the next sign-in asks for both.
 
+**A card can require a service.** `- tool, required: mcp github/get_issue`
+(or `mcp github` for the service) in a card's `## Inputs and required
+tools` holds implementation until the run that would start is granted it,
+read from the same plan a launch freezes into its manifest
+(`mcpservice.plan`, wired into `inputs` by `board.wire()`). The Inputs tab
+names the first reason it is not, configuration first — not registered,
+disabled, not visible to the run's role, no such approved tool, a writing
+tool for a read-only role (never granted because a card asks), a name no
+harness can call, a harness that cannot be isolated — then this moment's:
+signed out, a scope it needs, a secret not stored, the gateway not running,
+the tool withheld for a changed definition. A person's move into In
+Progress is refused only for configuration; the launch is refused for
+both, and once more after the grant is frozen, so a sign-in that lapses in
+between refuses the launch with nothing started. The prompt's Inputs list
+names the tool as the run calls it (`mcp__github__get_issue`). A tool lost
+during a run (an expiry, a drift) is not watched for: the gateway refuses
+the call, and its audit shows it.
+
 **Not supported, and said so:** `private_key_jwt` client authentication,
 client-ID metadata documents (a board on loopback cannot publish one), API
 keys in a URL's query string, several accounts for one service (register it
@@ -5326,10 +5344,11 @@ own template is never rewritten.
 Tools bench can verify against the run that would start, and nothing
 else: `check <name>` (a named check that run may ask for), `command
 <prefix>` (one of its command grants), `capability <word>` (declared by
-its harness), `image-reading` and `pdf-reading`. A required tool the run
-is not granted reads Blocked and names the configuration that would
-grant it. **Nothing is granted, installed or widened because a card
-asks.**
+its harness), `image-reading`, `pdf-reading` and `mcp <service>[/<tool>]`
+(an MCP service, or one tool of it, the run is granted through bench's
+gateway — see "MCP services"). A required tool the run is not granted
+reads Blocked and names the configuration that would grant it. **Nothing
+is granted, installed or widened because a card asks.**
 
 **Discovery proposes; a person classifies.** Every Markdown link, image
 and bare address in the brief's prose is found — never one inside a code

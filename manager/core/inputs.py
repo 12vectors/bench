@@ -65,6 +65,7 @@ import urllib.parse
 from pathlib import Path
 
 import config
+import mcppolicy
 import profiles
 import records
 import redact
@@ -150,7 +151,17 @@ TOOL_KINDS = {
     "capability": "a capability the run's harness enforces",
     "image-reading": "reading images as images",
     "pdf-reading": "reading PDF documents",
+    "mcp": "an MCP service, or one of its tools (`mcp <service>/<tool>`), the "
+           "run is granted through bench's gateway",
 }
+
+# What a run of an intent on a harness would be granted MCP services, and
+# what would be left out and why — `mcpservice.plan`, the very function a
+# launch freezes into its manifest. `mcpservice` sits above this module, so
+# `board.wire()` hands it over; left unset, an `mcp` requirement reads
+# blocked rather than guessed at.
+MCP_PLAN = None
+MCP_SPEC_RE = re.compile(r"^([a-z0-9][a-z0-9_-]{0,47})(?:/([A-Za-z0-9_.-]{1,128}))?$")
 
 # Tests only: a fixture server listens on loopback, which the product
 # never retrieves from.
@@ -626,7 +637,103 @@ def _delivery_problem(row: dict, run: dict) -> tuple[str, str] | None:
     return None
 
 
-def _tool_row(entry: dict, run: dict) -> dict:
+def _mcp_plan(run: dict, memo: dict | None) -> dict | None:
+    if MCP_PLAN is None:
+        return None
+    key = ("mcp", run["intent"], run["harness"])
+    if memo is not None and key in memo:
+        return memo[key]
+    try:
+        found = MCP_PLAN(run["intent"], run["harness"] or "")
+    except Exception:  # noqa: BLE001 — unreadable is unusable, said below
+        found = None
+    if memo is not None:
+        memo[key] = found
+    return found
+
+
+def _mcp_row(row: dict, rest: str, run: dict, memo: dict | None) -> None:
+    """`mcp <service>[/<tool>]`: available only when the run that would
+    start is granted it now. Every other answer names its reason, the
+    registry's first — a stopped gateway never hides that the service is
+    not visible to this run at all. `runtime` marks a reason that is this
+    moment's (signed out, the gateway down) rather than configuration: a
+    person's move is not refused for it, a launch is."""
+    match = MCP_SPEC_RE.match(rest)
+    settings = "Settings → MCP services"
+    if not match:
+        row.update(why=f"{rest!r} is not an MCP service or service/tool name",
+                   remedy="write `mcp <service>` or `mcp <service>/<tool>`, as named in "
+                          f"{settings}")
+        return
+    name, tool = match.group(1), match.group(2)
+    role = mcppolicy.role_of(run["intent"])
+    label = mcppolicy.ROLES[role][0] if role else run["intent"]
+    svc = mcppolicy.service(name)
+    if svc is None:
+        row.update(why=f"no MCP service named {name} is registered on this board",
+                   remedy=f"add it in {settings}; nothing is granted because a card asks")
+        return
+    if not svc.get("enabled"):
+        row.update(why=f"the MCP service {name} is disabled",
+                   remedy=f"enable it in {settings}")
+        return
+    if role is None or role not in (svc.get("roles") or []):
+        row.update(why=f"{name} is not visible to the {label} (the {run['intent']} run)",
+                   remedy=f"tick {label} under Visible to, in {settings}")
+        return
+    if tool:
+        entry = (svc.get("tools") or {}).get(tool)
+        if not entry or not entry.get("enabled", True):
+            row.update(why=f"{name} has no approved tool {tool}",
+                       remedy=f"open {name} in {settings}, Inspect tools and tick {tool}")
+            return
+        if mcppolicy.ROLES[role][2] and entry.get("effect") != "read":
+            row.update(why=f"{tool} writes, and the {label} is given tools that read only",
+                       remedy="nothing is granted because a card asks: the work needs a "
+                              "role that may write, or a person to mark the tool Reads "
+                              "if it truly only reads")
+            return
+        why = mcppolicy.tool_unusable(name, tool)
+        if why:
+            row.update(why=f"{tool} cannot be given to an agent: {why}", remedy=None)
+            return
+    plan = _mcp_plan(run, memo)
+    if plan is None:
+        row.update(why="bench could not ask what an MCP grant would hold here",
+                   remedy="start the board (its MCP gateway is wired at start)",
+                   runtime=True)
+        return
+    if plan.get("harnessWhy"):
+        row.update(why=plan["harnessWhy"],
+                   remedy="run implementation on a harness that can be isolated "
+                          "(Settings → Agents)")
+        return
+    withheld = (plan.get("withheld") or {}).get(name) or {}
+    if tool and tool in withheld:
+        row.update(why=f"{tool} is withheld: {withheld[tool]}",
+                   remedy=f"Review tools for {name} in {settings}", runtime=True)
+        return
+    omitted = next((o for o in plan.get("omitted") or [] if o.get("name") == name), None)
+    if omitted is not None:
+        row.update(why=f"{name}: {omitted.get('why')}",
+                   remedy=f"settle it in {settings} (sign in, store its secret, or "
+                          f"install and start the gateway)", runtime=True)
+        return
+    granted = next((g for g in plan.get("services") or [] if g.get("name") == name), None)
+    names = [t["name"] for t in (granted or {}).get("tools") or []]
+    if granted is None or (tool and tool not in names):
+        row.update(why=f"{name}{'/' + tool if tool else ''} would not be granted to the "
+                       f"{run['intent']} run", remedy=f"check {name} in {settings}")
+        return
+    fmt = plan.get("toolName") or "{server}__{tool}"
+    called = [mcppolicy.tool_name(fmt, name, t) for t in ([tool] if tool else names)]
+    row.update(status="available",
+               how="call " + ", ".join(f"`{c}`" for c in called[:8])
+               + (f" and {len(called) - 8} more" if len(called) > 8 else ""))
+
+
+def _tool_row(entry: dict, run: dict, memo: dict | None = None) -> dict:
     spec = entry["source"].strip()
     word, _, rest = spec.partition(" ")
     word, rest = word.lower(), rest.strip()
@@ -669,6 +776,8 @@ def _tool_row(entry: dict, run: dict) -> dict:
         else:
             row.update(why=f"{harness} does not declare the capability '{rest}'",
                        remedy="choose a harness that declares it (Settings → Agents)")
+    elif word == "mcp":
+        _mcp_row(row, rest, run, memo)
     elif word in ("image-reading", "pdf-reading"):
         rep = "image" if word == "image-reading" else "pdf"
         if run["declared"] and run["delivery"] == "exact-read" and rep in run["representations"]:
@@ -826,7 +935,7 @@ def _supporting(row: dict, depth: int) -> list[dict]:
 
 def readiness(filename: str, stage: str, *, intent: str = "work",
               found: dict | None = None, text: str | None = None,
-              rec: dict | None = None) -> dict:
+              rec: dict | None = None, memo: dict | None = None) -> dict:
     """The card's information, read now: its contract, every input and
     tool with its state, what the brief names that the contract does not,
     and one state for the card. Passive — reads local files, fetches
@@ -893,7 +1002,7 @@ def readiness(filename: str, stage: str, *, intent: str = "work",
             take({"source": ident["identity"] or ref["source"], "label": ref["label"],
                   "classification": "required", "origin": "supporting",
                   "via": row["display"], "note": "", "follow": False}, depth)
-    tools = [_tool_row(entry, run) for entry in declared["tools"]]
+    tools = [_tool_row(entry, run, memo) for entry in declared["tools"]]
 
     listed = {r["identity"] for r in rows if r["origin"] == "section"}
     candidates = [r for r in rows if r["origin"] != "section"]
@@ -969,7 +1078,8 @@ def _identify_from(source: str, parent: dict) -> dict:
 PUBLIC_ROW = ("kind", "source", "identity", "display", "type", "root",
               "classification", "note", "label", "origin", "follow", "via",
               "status", "why", "remedy", "representation", "sha256", "bytes",
-              "checkedAt", "revision", "delivery", "retrieved", "stale", "how")
+              "checkedAt", "revision", "delivery", "retrieved", "stale", "how",
+              "runtime")
 
 
 def _public_row(row: dict) -> dict:
@@ -1023,6 +1133,7 @@ def board(collected: dict) -> dict:
     # reading takes from it (the harness, its delivery route, the checks
     # and grants) depends on which card's worktree path it was asked with
     profile = None
+    memo: dict = {}       # one MCP grant plan per pass, whatever the card
     for group in collected.get("stages") or []:
         if group.get("slug") == "done":
             continue
@@ -1034,7 +1145,7 @@ def board(collected: dict) -> dict:
                 if profile is None:
                     profile = profiles.resolve("work", worktree=config.WORKTREES / task["file"][:-3])
                 found = summary(readiness(task["file"], group["slug"], text=body,
-                                          found=profile))
+                                          found=profile, memo=memo))
             except (OSError, ValueError):
                 continue
             if found:
@@ -1050,11 +1161,18 @@ def _mentions_anything(text: str) -> bool:
 # ── enforcement ────────────────────────────────────────────────────────
 
 
-def refusal(reading: dict) -> str | None:
+def refusal(reading: dict, purpose: str = "launch") -> str | None:
+    """Why a launch (or, with `purpose="move"`, a person's move into
+    in-progress) is refused for the card's information, or None. A move is
+    not refused for what holds only at this moment — an MCP service signed
+    out, its gateway down: the launch is, and says so then."""
     if reading["state"] in ("ready", "not-applicable"):
         return None
     bad = [r for r in reading["inputs"] + reading["tools"]
            if r["classification"] == "required" and r["status"] in ("blocked", "unchecked")]
+    if purpose == "move" and bad and all(r.get("runtime") for r in bad) \
+            and not reading["section"]["problems"]:
+        return None
     named = "; ".join(f"{r['display']} — {r['why']}" for r in bad[:3]) or reading["sentence"]
     more = f" (and {len(bad) - 3} more)" if len(bad) > 3 else ""
     word = {"needs-information": "needs information",
@@ -1086,7 +1204,7 @@ def move_refusal(filename: str, source: str, target: str) -> str | None:
         reading = readiness(filename, source)
     except (OSError, ValueError):
         return None
-    return refusal(reading)
+    return refusal(reading, purpose="move")
 
 
 # ── delivery: what a launch is given ───────────────────────────────────
@@ -1132,6 +1250,31 @@ def attach(found: dict, filename: str, stage: str) -> dict:
                    if item.get("kind") == "card-input"}
     for row in found["information"]["inputs"]:
         row["contextName"] = by_identity.get(row["identity"])
+    return found
+
+
+def confirm_tools(found: dict, filename: str = "") -> dict:
+    """After the MCP grant is frozen into the manifest: every required
+    `mcp` tool the readiness check found available is in that grant, or
+    the launch refuses — a sign-in can lapse between the two."""
+    info = found.get("information") or {}
+    granted = {s.get("name"): {t.get("name") for t in s.get("tools") or []}
+               for s in (found.get("mcp") or {}).get("services") or []}
+    for row in info.get("tools") or []:
+        if row.get("classification") != "required" or row.get("status") != "available":
+            continue
+        word, _, rest = str(row.get("source", "")).strip().partition(" ")
+        if word.lower() != "mcp":
+            continue
+        match = MCP_SPEC_RE.match(rest.strip())
+        if not match:
+            continue
+        name, tool = match.group(1), match.group(2)
+        if name not in granted or (tool and tool not in granted[name]):
+            raise NotReady(f"{filename or 'this card'} requires {row['display']}, and "
+                           f"the MCP grant changed while the launch was being prepared — "
+                           f"nothing was started; check {name} in Settings → MCP services "
+                           f"and start again")
     return found
 
 

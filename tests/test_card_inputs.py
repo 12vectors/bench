@@ -956,5 +956,145 @@ class Layouts(unittest.TestCase):
                 self.assertEqual(after["state"], "ready", after["sentence"])
 
 
+class MCPRequirement(Fixture):
+    """`- tool, required: mcp <service>[/<tool>]`: available only when the
+    run that would start is granted it — read from the same plan a launch
+    freezes — and never granted because a card asks."""
+
+    SHA = "a" * 64
+
+    def setUp(self):
+        super().setUp()
+        import mcppolicy  # noqa: PLC0415
+        import mcpservice  # noqa: PLC0415
+        self.mcppolicy, self.mcpservice = mcppolicy, mcpservice
+        self.addCleanup(setattr, config, "LOCAL", config.LOCAL)
+        config.LOCAL = self.tmp / "local"
+        config.LOCAL.mkdir()
+        self.addCleanup(setattr, inputs, "MCP_PLAN", inputs.MCP_PLAN)
+        inputs.MCP_PLAN = mcpservice.plan
+        self.gateway = {"running": True, "services": {"notes": {"signedIn": True}}}
+        patcher = mock.patch.object(mcpservice, "status", lambda force=False: self.gateway)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.registry()
+
+    def registry(self, **overrides):
+        svc = {"name": "notes", "url": "https://notes.example.com/mcp", "transport": "http",
+               "auth": {"kind": "oauth", "scopes": ["notes"]}, "description": "Notes",
+               "usage": "", "enabled": True, "roles": ["coding"],
+               "tools": {"get_note": {"effect": "read", "enabled": True, "sha256": self.SHA},
+                         "add_note": {"effect": "write", "enabled": True, "sha256": self.SHA}}}
+        svc.update(overrides)
+        self.mcppolicy.path().write_text(json.dumps({"v": 1, "services": [svc]}))
+
+    def requiring(self, spec: str, cls: str = "required") -> str:
+        return self.put("07-x.md", card("## Inputs and required tools\n\n"
+                                        f"- tool, {cls}: mcp {spec} — the notes\n"))
+
+    def tool(self, spec: str, **kw) -> dict:
+        reading = self.reading(self.requiring(spec), **kw)
+        return self.row(reading, f"mcp {spec}")
+
+    def test_a_granted_tool_is_available_and_named_as_the_run_calls_it(self):
+        row = self.tool("notes/add_note")
+        self.assertEqual(row["status"], "available", row)
+        self.assertIn("`mcp__notes__add_note`", row["how"])
+        whole = self.tool("notes")
+        self.assertEqual(whole["status"], "available")
+        self.assertIn("mcp__notes__get_note", whole["how"])
+
+    def test_each_reason_it_is_not_names_its_remedy(self):
+        cases = [
+            ({}, "docs/x", "no MCP service named docs", False),
+            ({"enabled": False}, "notes/get_note", "disabled", False),
+            ({"roles": ["reviewer"]}, "notes/get_note", "not visible to the Coding agent", False),
+            ({}, "notes/delete_all", "no approved tool delete_all", False),
+        ]
+        for overrides, spec, why, runtime in cases:
+            with self.subTest(spec=spec, overrides=overrides):
+                self.registry(**overrides)
+                row = self.tool(spec)
+                self.assertEqual(row["status"], "blocked", row)
+                self.assertIn(why, row["why"])
+                self.assertTrue(row["remedy"])
+                self.assertEqual(bool(row.get("runtime")), runtime)
+        self.registry()
+        self.gateway["services"]["notes"] = {"signedIn": False}
+        row = self.tool("notes/get_note")
+        self.assertEqual(row["status"], "blocked")
+        self.assertIn("sign-in needed", row["why"])
+        self.assertTrue(row["runtime"])
+        self.gateway["services"]["notes"] = {"signedIn": True, "drift": {"get_note": "changed"}}
+        row = self.tool("notes/get_note")
+        self.assertIn("withheld", row["why"])
+        self.assertTrue(row["runtime"])
+        self.gateway = {"running": False, "services": {}}
+        row = self.tool("notes/get_note")
+        self.assertIn("gateway is not running", row["why"])
+
+    def test_a_write_tool_is_never_given_to_a_read_only_role_because_a_card_asks(self):
+        self.registry(roles=["reviewer"])
+        row = self.tool("notes/add_note", intent="review")
+        self.assertEqual(row["status"], "blocked")
+        self.assertIn("read only", row["why"])
+        self.assertIn("nothing is granted because a card asks", row["remedy"])
+
+    def test_optional_is_left_out_and_the_card_stays_ready(self):
+        self.registry(enabled=False)
+        name = self.requiring("notes/get_note", cls="optional")
+        reading = self.reading(name)
+        self.assertEqual(self.row(reading, "mcp notes")["status"], "optional")
+        self.assertEqual(reading["state"], "ready")
+
+    def test_a_move_waits_only_for_configuration_and_a_launch_for_everything(self):
+        name = self.requiring("notes/get_note")
+        self.gateway["services"]["notes"] = {"signedIn": False}
+        self.assertIsNone(inputs.move_refusal(name, "to-do", "in-progress"),
+                          "a person's move is not refused for a sign-in that lapsed")
+        with self.assertRaises(inputs.NotReady) as raised:
+            inputs.require_ready(name, "to-do")
+        self.assertIn("sign-in needed", str(raised.exception))
+        self.registry(roles=["reviewer"])
+        self.assertIn("not visible", inputs.move_refusal(name, "to-do", "in-progress"))
+
+    def test_unwired_reads_blocked_never_available(self):
+        inputs.MCP_PLAN = None
+        row = self.tool("notes/get_note")
+        self.assertEqual(row["status"], "blocked")
+        self.assertIn("could not ask", row["why"])
+
+    def test_one_plan_per_board_pass(self):
+        calls = []
+        real = self.mcpservice.plan
+        inputs.MCP_PLAN = lambda *a: calls.append(a) or real(*a)
+        for n in range(3):
+            self.put(f"0{n}-x.md", card("## Inputs and required tools\n\n"
+                                        "- tool, required: mcp notes/get_note\n"))
+        collected = {"stages": [{"slug": "to-do", "tasks": [
+            {"file": f"0{n}-x.md", "body": (self.work / "tasks" / "to-do" / f"0{n}-x.md").read_text()}
+            for n in range(3)]}]}
+        found = inputs.board(collected)
+        self.assertEqual(len(found), 3)
+        self.assertEqual(len(calls), 1)
+
+    def test_a_launch_is_held_to_the_grant_it_freezes(self):
+        name = self.requiring("notes/get_note")
+        (self.work / "tasks" / "to-do" / name).rename(self.work / "tasks" / "in-progress" / name)
+        found = profiles.manifest("work", name, "in-progress",
+                                  worktree=config.WORKTREES / name[:-3])
+        inputs.attach(found, name, "in-progress")
+        # the sign-in lapses between the reading and the freeze
+        self.gateway["services"]["notes"] = {"signedIn": False}
+        self.mcpservice.attach(found, "work")
+        with self.assertRaises(inputs.NotReady) as raised:
+            inputs.confirm_tools(found, name)
+        self.assertIn("grant changed", str(raised.exception))
+        self.gateway["services"]["notes"] = {"signedIn": True}
+        self.mcpservice.attach(found, "work")
+        inputs.confirm_tools(found, name)      # held: nothing raised
+        self.assertIn("call `mcp__notes__get_note`", inputs.prompt_block(found))
+
+
 if __name__ == "__main__":
     unittest.main()

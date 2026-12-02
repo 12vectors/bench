@@ -339,17 +339,44 @@ def stop() -> bool:
     return True
 
 
-def status(force: bool = False) -> dict:
-    """The gateway's own reading, cached for a few seconds: daemon,
-    store, and each service's sign-in state."""
-    if not force and _STATUS["value"] is not None and time.time() - _STATUS["at"] < STATUS_TTL:
-        return _STATUS["value"]
-    code, found = control("GET", "status", timeout=5)
+def _read_status() -> dict:
+    code, found = control("GET", "status", timeout=3)
     value = {"running": code == 200, "store": found.get("store") if code == 200 else None,
              "services": found.get("services", {}) if code == 200 else {},
              "runtime": runtime_status(), "port": _daemon().get("port") or PORT,
              "tokenStore": TOKEN_STORE}
     _STATUS.update(at=time.time(), value=value)
+    return value
+
+
+_REFRESHING = threading.Lock()
+
+
+def _refresh_in_background() -> None:
+    if not _REFRESHING.acquire(blocking=False):
+        return                     # one refresh at a time
+
+    def run():
+        try:
+            _read_status()
+        finally:
+            _REFRESHING.release()
+    threading.Thread(target=run, name="mcp-status", daemon=True).start()
+
+
+def status(force: bool = False) -> dict:
+    """The gateway's own reading, cached for a few seconds: daemon,
+    store, and each service's sign-in state. A reading past its time is
+    answered as it was while a fresh one is asked for in the background,
+    so a board read never waits on the gateway; `force` waits."""
+    value = _STATUS["value"]
+    if force or value is None:
+        with _LOCK:
+            if not force and _STATUS["value"] is not None:
+                return _STATUS["value"]
+            return _read_status()
+    if time.time() - _STATUS["at"] >= STATUS_TTL:
+        _refresh_in_background()
     return value
 
 
@@ -507,8 +534,14 @@ def usable(name: str, auth: str, gateway: dict, secrets=()) -> str | None:
     if not gateway.get("running"):
         return "the MCP gateway is not running"
     found = (gateway.get("services") or {}).get(name) or {}
+    if auth == "oauth" and found.get("needsScope"):
+        return f"a call needs the scope {found['needsScope']}: sign in again"
     if auth == "oauth" and not found.get("signedIn"):
         return "sign-in needed"
+    error = found.get("lastError") or {}
+    if error.get("code") == "sign-in-needed" and \
+            float(error.get("at") or 0) > float(found.get("lastOk") or 0):
+        return "the service refused the gateway's credential: sign in again"
     if auth == "header" and not found.get("credential"):
         return "no API key is stored"
     stored = found.get("secrets") or {}
@@ -524,20 +557,35 @@ def plan(intent: str, harness: str) -> dict:
     that cannot be used now is left out with a note, never a refusal."""
     visible = mcppolicy.visible(intent)
     adapter = _adapter_mcp(harness)
-    out = {"services": [], "omitted": [], "toolName": adapter["toolName"],
-           "role": mcppolicy.role_of(intent)}
+    out = {"services": [], "omitted": [], "withheld": {}, "toolName": adapter["toolName"],
+           "role": mcppolicy.role_of(intent), "harness": harness}
     if not visible:
         return out
     if not adapter["able"]:
         out["omitted"] = [{"name": s["name"], "why": adapter["why"]} for s in visible]
+        out["harnessWhy"] = adapter["why"]     # configuration, not this moment
         return out
     gateway = status()
     for svc in visible:
         why = usable(svc["name"], svc["auth"], gateway, svc.get("secrets") or ())
         if why:
             out["omitted"].append({"name": svc["name"], "why": why})
-        else:
-            out["services"].append(svc)
+            continue
+        # tools whose definition the gateway saw change are withheld from
+        # every run until reviewed: a grant does not name them
+        drift = ((gateway.get("services") or {}).get(svc["name"]) or {}).get("drift") or {}
+        if drift:
+            out["withheld"][svc["name"]] = {t: f"its definition {why} since it was approved"
+                                            if why == "changed" else
+                                            "the service no longer offers it"
+                                            for t, why in drift.items()}
+            svc = {**svc, "tools": [t for t in svc["tools"] if t["name"] not in drift]}
+            if not svc["tools"]:
+                out["omitted"].append({"name": svc["name"],
+                                       "why": "its tools changed and are withheld "
+                                              "until reviewed in Settings"})
+                continue
+        out["services"].append(svc)
     return out
 
 

@@ -567,6 +567,10 @@ def _profiled(intent: str, filename: str, stage: str, *,
     # service that cannot be used now is left out with a note; visibility
     # never refuses a launch.
     mcpservice.attach(found, intent)
+    if information:
+        # a required MCP tool the card names must be in the grant just
+        # frozen, not only in the reading a moment ago
+        inputs.confirm_tools(found, filename)
     found = profiles.require(found)
     profiles.pin(found)
     if information:

@@ -328,6 +328,33 @@ class Mcp(unittest.TestCase):
         self.wait_text(b, ["OAuth — signed in"])   # notes is still signed in
         self.assertNotIn("error=", b.eval("location.href"), "no answer stays in the address")
 
+    def test_7_a_card_can_require_a_service(self):
+        # a card's Inputs say whether the run that would start is granted
+        # the MCP tool it needs — read from the plan a launch freezes
+        name = "41-read-the-notes.md"
+        (self.backend.work / "tasks" / "to-do" / name).write_text(
+            "# 41 — Read the notes\n\n**Status:** To Do\n**Priority:** Medium\n\n"
+            "Answer from the notes.\n\n## Inputs and required tools\n\n"
+            "- tool, required: mcp notes/add_note — the notes to answer from\n")
+        b = S["browser"]
+        b.origin = self.backend.url
+        b.viewport(1280, 900)
+        b.goto("/cards/41?tab=inputs")
+        self.wait_text(b, ["mcp notes/add_note", "Available", "mcp__notes__add_note"], sel="body")
+        shot("mcp-card-requirement-available-night")
+        code, _ = self.backend.post("/api/mcp/enable", {
+            "name": "notes", "enabled": False,
+            "expected": json.loads(self.backend.get("/api/mcp")[1])["mcp"]["revision"]},
+            headers={"X-Bench-Settings": "1"})
+        self.assertEqual(code, 200)
+        b.goto("/cards/41?tab=inputs")
+        self.wait_text(b, ["Blocked", "the MCP service notes is disabled", "enable it"], sel="body")
+        shot("mcp-card-requirement-blocked-night")
+        self.backend.post("/api/mcp/enable", {
+            "name": "notes", "enabled": True,
+            "expected": json.loads(self.backend.get("/api/mcp")[1])["mcp"]["revision"]},
+            headers={"X-Bench-Settings": "1"})
+
     def test_5_narrow_in_both_themes(self):
         for dark in (True, False):
             b = self.page(390, 844, dark=dark)

@@ -171,6 +171,9 @@ def wire() -> None:
     # supervisor and may not import it, so the reading is handed to it
     if mcpservice.doctor_findings not in doctor.INSPECT_HOOKS:
         doctor.INSPECT_HOOKS.append(mcpservice.doctor_findings)
+    # a card's `tool, required: mcp …` is read against the grant a launch
+    # would freeze (task: card-level MCP requirement)
+    inputs.MCP_PLAN = mcpservice.plan
 
 
 def refuse_broken_layout() -> None:

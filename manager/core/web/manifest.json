@@ -326,8 +326,8 @@
    "type": "text/javascript; charset=utf-8"
   },
   "views/detail/sections.js": {
-   "bytes": 125438,
-   "sha256": "84cbf7f6bfe3a35e6a5597ad3368add22637de6dd3d85a241ff8e2029c1ad3cd",
+   "bytes": 125755,
+   "sha256": "87d7764f1f6084a5580bc3fdc9e011dd135044f391833f66f21bc7806dd0f975",
    "type": "text/javascript; charset=utf-8"
   },
   "views/doctor.js": {
