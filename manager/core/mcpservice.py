@@ -266,6 +266,11 @@ def start() -> dict:
         record = _daemon()
         if _owned(record) and health() is not None:
             return {"ok": True, "adopted": True, "port": record["port"]}
+        if _owned(record):
+            # bench's own gateway, alive and not answering: it serves no run,
+            # and leaving it would hop the new one to another port and orphan
+            # this one — it is stopped first (only ever bench's own)
+            stop()
         port, moved = _choose_port()
         if port is None:
             return {"ok": False, "why": moved}

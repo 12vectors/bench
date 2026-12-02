@@ -555,10 +555,16 @@ class Gateway(unittest.TestCase):
         self.assertNotIn("s3cret-fixture", json.dumps(self.audit()))
 
     def test_a_service_nobody_signed_in_to_says_so(self):
-        self.service("notes", "oauth")
+        port = self.service("notes", "oauth")
         self.gateway()
         code, answer = self.control("tools/notes")
         self.assertEqual((code, answer["code"]), (409, "sign-in-needed"), answer)
+        # a run's request never registers a client upstream on its own
+        self.grant("run-1", {"notes": {"get_note": "a" * 64}})
+        done = self.agent_raw("notes", "run-1", [["get_note", {"id": "1"}]])
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("sign-in needed", done.stderr)
+        self.assertEqual(self.fixture(port, "/clients"), "0")
 
     # ── what an agent's token can and cannot do ──────────────────────
     def test_only_granted_tools_exist_and_everything_else_is_refused(self):

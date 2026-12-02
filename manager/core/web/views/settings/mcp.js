@@ -402,7 +402,7 @@ function authChoice(a, d) {
 function connectionFields(a, d, m) {
   const auth = authChoice(a, d);
   const transport = a.transportChoice || d.transport || 'http';
-  const reg = a.registration || (d.registration === 'dynamic' ? 'dynamic' : 'pre-registered');
+  const reg = a.registration || (d.registration === 'pre-registered' ? 'pre-registered' : 'dynamic');
   const radio = (v, label) => `<label class="cb"><input type="radio" name="mcp-add-auth" ` +
     `data-mcpauth="${v}"${auth === v ? ' checked' : ''}> ${label}</label>`;
   let out = `<div class="fgrid">` +

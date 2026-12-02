@@ -225,16 +225,31 @@ class FreshProvider(OAuthClientProvider):
         mine = self.context.current_tokens
         if held is not None and (mine is None or held.access_token != mine.access_token):
             self._initialized = False
+        self._current_url = request.url
         flow = super()._auth_flow(request)
         try:
             outgoing = await flow.__anext__()
             while True:
+                if self._registers(outgoing):
+                    # an agent's request never registers a client: that is a
+                    # person's sign-in. Refused before anything is sent.
+                    await flow.aclose()
+                    raise upstream.SignInNeeded(
+                        f"{self.context.storage.name}: sign-in needed")
                 incoming = yield outgoing
                 if outgoing is request or outgoing.url == request.url:
                     self.context.storage.note_answer(incoming)
                 outgoing = await flow.asend(incoming)
         except StopAsyncIteration:
             return
+
+    def _registers(self, outgoing) -> bool:
+        if outgoing.method != "POST" or outgoing.url == self._current_url:
+            return False
+        meta = self.context.oauth_metadata
+        endpoint = str(meta.registration_endpoint) if meta and meta.registration_endpoint else None
+        return (endpoint is not None and str(outgoing.url) == endpoint) \
+            or outgoing.url.path.rstrip("/").endswith("/register")
 
 
 # The scope an interactive sign-in asks for. The SDK chooses it (the
@@ -287,6 +302,10 @@ class OAuth:
             raise upstream.SignInNeeded(f"{name}: sign-in needed")
 
         held = (store.get(name) if store else None) or {}
+        if not held.get("client") or not (held.get("tokens") or {}).get("access_token"):
+            # never signed in (or signed out): nothing to present, and the
+            # SDK would otherwise register a client on a run's behalf
+            raise upstream.SignInNeeded(f"{name}: sign-in needed")
         redirect = (held.get("client") or {}).get("redirect_uris", [None])[0] \
             or f"{self.public_base or 'http://127.0.0.1'}{CALLBACK_PATH}"
         return FreshProvider(svc["url"], _metadata(svc, redirect),

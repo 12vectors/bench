@@ -218,6 +218,11 @@ async def require_scope(request):
     return PlainTextResponse("required")
 
 
+@srv.custom_route("/clients", methods=["GET"])
+async def clients(request):
+    return PlainTextResponse(str(len(provider.clients) if provider else 0))
+
+
 @srv.custom_route("/last-scope", methods=["GET"])
 async def last_scope(request):
     return PlainTextResponse(provider.last_scope if provider else "")

@@ -431,8 +431,8 @@
    "type": "text/javascript; charset=utf-8"
   },
   "views/settings/mcp.js": {
-   "bytes": 46691,
-   "sha256": "138c379f5b36a5f9d9ef1c12672797839cd4dd224722497df2571b24369b4664",
+   "bytes": 46698,
+   "sha256": "4d2dddbaec0837807f992179f4f9274f0651f0c09c2fc600962b6955a6788891",
    "type": "text/javascript; charset=utf-8"
   },
   "views/settings/overview.js": {
