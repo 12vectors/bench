@@ -208,14 +208,16 @@ function toolRows(e, m) {
     const t = e.tools[name];
     const l = live && live[name];
     const drift = t && l && t.sha256 !== l.sha256;
-    const status = !t ? '<span class="sbadge">New — not approved</span>'
+    const status = l && l.unusable ? `<span class="sbadge warn">Cannot be given to an agent: ${esc(l.unusable)}</span>`
+      : !t ? '<span class="sbadge">New — not approved</span>'
       : drift ? '<span class="sbadge warn">Changed since approved — withheld until you approve it again</span>'
       : live && !l ? '<span class="sbadge warn">No longer offered</span>' : '';
     const desc = (l && l.description) || (t && t.description) || '';
     const id = `mcp-t-${name.replace(/[^A-Za-z0-9_-]/g, '_')}`;
     return `<div class="frow mcptool">` +
       `<label class="cb" for="${id}"><input type="checkbox" id="${id}" data-mcptool="${esc(name)}"` +
-      `${t && t.enabled !== false && !drift ? ' checked' : ''}${!l && !t ? ' disabled' : ''}> ` +
+      `${t && t.enabled !== false && !drift && !(l && l.unusable) ? ' checked' : ''}` +
+      `${(!l && !t) || (l && l.unusable) ? ' disabled' : ''}> ` +
       `<code>${esc(name)}</code></label>` +
       `<select data-mcpeffect="${esc(name)}" aria-label="what ${esc(name)} does">` +
       ['read', 'write'].map(v => `<option value="${v}"${((t && t.effect) || 'write') === v ? ' selected' : ''}>` +

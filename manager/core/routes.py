@@ -2631,6 +2631,11 @@ def post_mcp(req) -> None:
             if gateway_ready():
                 mcpservice.write_config()
                 code, found = mcpservice.control("GET", f"tools/{name}", timeout=40)
+                # a tool an agent's harness could not call by name is listed,
+                # and cannot be approved
+                for tool in found.get("tools") or [] if code == 200 else []:
+                    if isinstance(tool, dict):
+                        tool["unusable"] = mcppolicy.tool_unusable(name, str(tool.get("name", "")))
                 req.reply(200 if code == 200 else 409, {"tools": found})
         elif action == "unlock":
             if gateway_ready():

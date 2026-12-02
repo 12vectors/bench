@@ -488,9 +488,18 @@ def _adapter_mcp(harness: str) -> dict:
         data = {}
     block = data.get("mcp") if isinstance(data.get("mcp"), dict) else {}
     fmt = block.get("toolName") if isinstance(block.get("toolName"), str) else ""
-    able = (data.get("capabilities") or {}).get("mcp-gateway") == "enforced" \
-        and "{server}" in fmt and "{tool}" in fmt
-    return {"able": able, "toolName": fmt}
+    caps = data.get("capabilities") or {}
+    able = caps.get("mcp-gateway") == "enforced" and "{server}" in fmt and "{tool}" in fmt
+    # a harness that cannot be held to bench's MCP configuration would hand
+    # the run the operator's own servers beside bench's: it is given none
+    isolated = caps.get("mcp-isolation") == "enforced"
+    why = None
+    if not able:
+        why = f"the {harness} harness cannot be handed MCP services"
+    elif not isolated:
+        why = (f"the {harness} harness cannot be isolated from your own MCP servers, "
+               f"so it is given none of bench's")
+    return {"able": able and isolated, "toolName": fmt, "why": why}
 
 
 def usable(name: str, auth: str, gateway: dict, secrets=()) -> str | None:
@@ -520,8 +529,7 @@ def plan(intent: str, harness: str) -> dict:
     if not visible:
         return out
     if not adapter["able"]:
-        out["omitted"] = [{"name": s["name"], "why": f"the {harness} harness "
-                           "cannot be handed MCP services"} for s in visible]
+        out["omitted"] = [{"name": s["name"], "why": adapter["why"]} for s in visible]
         return out
     gateway = status()
     for svc in visible:

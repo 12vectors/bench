@@ -86,6 +86,24 @@ MAX_ENV = 32
 EFFECTS = ("read", "write")
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 TOOL_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+# What an agent's harness can call: Claude Code spells a tool
+# `mcp__<service>__<tool>` and a model API takes at most 64 characters of
+# [A-Za-z0-9_-] for a tool's name. A tool outside that is listed by its
+# service and cannot be approved: no allow rule could name it.
+CALLABLE_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+MAX_CALLED = 64
+
+
+def tool_unusable(service: str, tool: str) -> str | None:
+    """Why an agent could not call this tool by name, or None."""
+    if not CALLABLE_RE.match(str(tool)):
+        return ("its name has characters an agent's harness cannot call: only "
+                "letters, digits, _ and - can be")
+    called = f"mcp__{service}__{tool}"
+    if len(called) > MAX_CALLED:
+        return (f"{called} is longer than the {MAX_CALLED} characters a tool's name "
+                f"may have — a shorter service name would make room")
+    return None
 HEADER_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 MAX_SERVICES = 64
@@ -276,6 +294,10 @@ def validate_service(svc: dict, at: str = "service") -> list[dict]:
         if not TOOL_RE.match(str(tool)):
             no("tool", field, "a tool name is letters, digits, . _ and -")
             continue
+        why = tool_unusable(str(svc.get("name", "")), str(tool))
+        if why and isinstance(entry, dict) and entry.get("enabled", True):
+            no("tool", field, f"{tool} cannot be approved: {why}")
+            continue
         if not isinstance(entry, dict):
             no("tool", field, "each tool is an object")
             continue
@@ -386,6 +408,8 @@ def visible(intent: str, registry: dict | None = None) -> list[dict]:
             if not entry.get("enabled", True):
                 continue
             if read_only and entry.get("effect") != "read":
+                continue
+            if tool_unusable(svc["name"], tool):
                 continue
             tools.append({"name": tool, "effect": entry["effect"],
                           "sha256": entry["sha256"],

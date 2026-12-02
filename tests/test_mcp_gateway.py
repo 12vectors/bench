@@ -153,7 +153,7 @@ class Gateway(unittest.TestCase):
             json.dumps({"v": 1, "services": self.services}))
         return port
 
-    def gateway(self, store="memory", passphrase=None, idle=None) -> int:
+    def gateway(self, store="memory", passphrase=None, idle=None, max_result=None) -> int:
         self.gw_port = _port()
         env = {k: v for k, v in os.environ.items() if not k.startswith("BENCH_MCP")}
         if store == "memory":
@@ -163,7 +163,8 @@ class Gateway(unittest.TestCase):
             env["BENCH_MCP_PASSPHRASE"] = passphrase
         self.spawn([str(GATEWAY), "--state", str(self.state), "--port",
                     str(self.gw_port), "--store", store]
-                   + (["--idle", str(idle)] if idle is not None else []), env=env)
+                   + (["--idle", str(idle)] if idle is not None else [])
+                   + (["--max-result", str(max_result)] if max_result else []), env=env)
         _wait(self.gw_port)
         return self.gw_port
 
@@ -395,6 +396,41 @@ class Gateway(unittest.TestCase):
         self.assertTrue(status["signedIn"])
         self.assertEqual(self.agent("notes", "run-1", [["get_note", {"id": "1"}]])
                          ["get_note"]["text"], "first note")
+
+    def test_a_result_over_the_limit_is_cut_not_refused(self):
+        self.service("notes", "big")
+        self.gateway(max_result=4096)
+        tools = self.approved("notes")
+        self.grant("run-1", {"notes": {"big": tools["big"]}})
+        seen = self.agent("notes", "run-1", [["big", {"n": 20000}], ["big", {"n": 10}]])
+        self.assertEqual(seen["big"], {"error": False, "text": "x" * 10})
+        audit = self.audit()
+        self.assertEqual([e["outcome"] for e in audit if e.get("tool") == "big"],
+                         ["truncated", "ok"])
+        done = self.agent_raw("notes", "run-1", [["big", {"n": 20000}]])
+        cut = json.loads(done.stdout)["big"]
+        text = cut["text"]
+        # `big` declares an output schema: its structured answer cannot be
+        # cut, so the run reads the cut text as an error saying why
+        self.assertTrue(cut["error"])
+        self.assertIn("cut this result", text)
+        self.assertLess(len(text), 4096)
+
+    def test_a_call_is_checked_against_the_runs_last_listing(self):
+        port = self.service("notes", "open")
+        self.gateway()
+        tools = self.approved("notes")
+        self.grant("run-1", {"notes": {"get_note": tools["get_note"]}})
+        before = self.initializes(port)
+        self.agent("notes", "run-1", [["get_note", {"id": "1"}]] * 3)
+        self.assertEqual(self.initializes(port) - before, 1)
+        # a drift after the listing is still caught: the cached definition
+        # matches, so the call goes through; once listed again it is refused
+        self.fixture(port, "/flip", post=True)
+        seen = self.agent("notes", "run-1", [["get_note", {"id": "1"}]])
+        self.assertEqual(seen["tools"], [], "the live listing withholds the changed tool")
+        self.assertTrue(seen["get_note"]["error"])
+        self.assertIn("tool-changed", seen["get_note"]["text"])
 
     def initializes(self, port) -> int:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/initializes", timeout=10) as r:

@@ -728,7 +728,17 @@ upstream. So:
   anything else is refused (`not-granted`) and recorded.
 - **A changed definition is withheld** (`tool-changed`) until a person
   reviews it again — a description that starts asking for secrets is a
-  different tool.
+  different tool. An agent's own listing is always made live; a call is
+  checked against the run's last listing when it is under 30 seconds old,
+  and against a fresh one otherwise, or when the two disagree.
+- **Only a name a harness can call is approved.** A tool whose name has
+  characters other than letters, digits, `_` and `-`, or whose
+  `mcp__<service>__<tool>` would exceed 64 characters, is listed with why
+  and cannot be ticked.
+- **A result over the limit is cut, not refused**: its text up to
+  1 MiB, then a line saying so (recorded as `truncated`). A tool whose
+  answer must be structured is told to the run as an error, since a cut
+  structured answer means nothing.
 - **Upstream-to-agent requests** (sampling, elicitation, roots) are never
   forwarded.
 - **Every call is recorded** in `manager/local/state/mcp/calls/<run>.jsonl`:
@@ -742,7 +752,7 @@ reuse one upstream session — for a stdio service, one process — keyed by
 the run's grant, the service and the service's configuration, so nothing
 passes between runs. It closes when the grant is revoked or expires (the
 run ended), after `BOARD_MCP_IDLE` seconds unused (300), when the
-service's configuration changes, and when the gateway stops; at most 4 per
+service's configuration changes, and when the gateway stops; at most 8 per
 run and 64 in all, the oldest idle closed first, and a request past both
 served one-shot. The OAuth provider re-reads the stored token before each
 request when a renewal replaced it, so renewals reach open sessions. A
@@ -824,7 +834,10 @@ point its CLI at the granted gateway endpoints:
   `mcp-isolation` and `mcp-gateway` enforced.
 - **opencode** — one `remote` server per granted endpoint in the run's own
   config file (0600, removed at exit). `mcp-gateway` enforced;
-  `mcp-isolation` unsupported, said with its reason.
+  `mcp-isolation` unsupported, said with its reason — and so **an opencode
+  run is given no service**: it would receive the operator's own MCP
+  servers beside bench's. The launch check says so, and the adapter's
+  rendering stays tested for the day it can be isolated.
 
 A grant naming anything but bench's loopback endpoint for that service
 refuses the launch (exit 65) rather than being rendered more broadly.

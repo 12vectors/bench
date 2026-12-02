@@ -32,6 +32,8 @@ def main(argv=None) -> int:
     parser.add_argument("--idle", type=float,
                         default=float(os.environ.get("BOARD_MCP_IDLE", "300")),
                         help="seconds a run's upstream session may sit unused")
+    parser.add_argument("--max-result", type=int, default=1024 * 1024,
+                        help="bytes of one tool result passed to a run; more is cut")
     parser.add_argument("--public-base", default="",
                         help="the board's own origin, for OAuth redirects")
     args = parser.parse_args(argv)
@@ -44,7 +46,7 @@ def main(argv=None) -> int:
     passphrase = os.environ.pop("BENCH_MCP_PASSPHRASE", "")
     gateway = Gateway(args.state, port=args.port, store_kind=args.store,
                       passphrase=passphrase, call_timeout=args.call_timeout,
-                      idle=args.idle)
+                      idle=args.idle, max_result=args.max_result)
     oauth.attach(gateway, public_base=args.public_base)
     uvicorn.run(gateway.app(), host="127.0.0.1", port=args.port,
                 log_level="warning", access_log=False)

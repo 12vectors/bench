@@ -585,5 +585,36 @@ class SignInConfiguration(Isolated):
         self.assertEqual(mcpservice._choose_port(), (port, None), "a free port is kept as it is")
 
 
+class CallableTools(Isolated):
+    """Round 3: a tool an agent's harness could not call is never approved
+    or granted, and a harness that cannot be isolated is given nothing."""
+
+    def test_a_name_a_harness_cannot_call_is_unusable(self):
+        self.assertIsNone(mcppolicy.tool_unusable("notes", "get_note"))
+        self.assertIn("characters", mcppolicy.tool_unusable("notes", "notes.get"))
+        self.assertIn("64", mcppolicy.tool_unusable("a" * 40, "b" * 20))
+
+    def test_it_cannot_be_approved_and_is_never_granted(self):
+        entry = service(tools={"notes.get": {"effect": "read", "enabled": True,
+                                             "sha256": SHA, "description": ""}})
+        self.assertTrue(any("cannot be approved" in p["why"]
+                            for p in mcppolicy.validate_service(entry)))
+        entry["tools"]["notes.get"]["enabled"] = False
+        self.assertFalse(any("cannot be approved" in p["why"]
+                             for p in mcppolicy.validate_service(entry)),
+                         "a tool left unticked is no reason to refuse the save")
+        registry = {"doc": {"v": 1, "services": [service(tools={
+            "notes.get": {"effect": "read", "enabled": True, "sha256": SHA},
+            "get_note": {"effect": "read", "enabled": True, "sha256": SHA}})]}}
+        tools = [t["name"] for t in mcppolicy.visible("work", registry)[0]["tools"]]
+        self.assertEqual(tools, ["get_note"])
+
+    def test_a_harness_that_cannot_be_isolated_is_given_no_service(self):
+        found = mcpservice._adapter_mcp("opencode")
+        self.assertFalse(found["able"])
+        self.assertIn("isolated", found["why"])
+        self.assertTrue(mcpservice._adapter_mcp("claude")["able"])
+
+
 if __name__ == "__main__":
     unittest.main()

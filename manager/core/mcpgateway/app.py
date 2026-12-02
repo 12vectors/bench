@@ -40,6 +40,7 @@ from scrub import scrub
 from store import StoreUnavailable, open_store
 
 VERSION = "1"
+LISTING_TTL = 30.0       # seconds a call may be checked against the last listing
 _SERVICE: contextvars.ContextVar[str] = contextvars.ContextVar("service")
 _GRANT: contextvars.ContextVar[dict] = contextvars.ContextVar("grant")
 
@@ -63,8 +64,12 @@ class Gateway:
         self.health: dict[str, dict] = {}
         # one upstream session per (run, service), closed when the run's
         # grant goes, when idle, or when the service's configuration changes
-        self.pool = Pool(self._open, idle=idle, live=self.state.grant_live,
+        self.pool = Pool(self._open, idle=idle, per_run=8, live=self.state.grant_live,
                          current=self._fingerprints)
+        # the last listing per (run, service): a call checks the tool's
+        # definition against it rather than listing the service again before
+        # every call. An agent's own listing is always made live.
+        self.listings: dict[tuple, tuple[float, list]] = {}
         self.open_store(passphrase)
 
     def open_store(self, passphrase: str = "") -> None:
@@ -187,8 +192,21 @@ class Gateway:
                 continue
             self.note_ok(name)
             self.observe(name, svc, tools)
+            self.listings[(run, name, fingerprint(svc))] = (time.monotonic(), tools)
+            if len(self.listings) > 256:
+                for key in sorted(self.listings, key=lambda k: self.listings[k][0])[:64]:
+                    self.listings.pop(key, None)
             return tools
         raise RuntimeError("unreachable")   # pragma: no cover
+
+    async def _listed_for_call(self, grant: dict, name: str, svc: dict):
+        """The listing a call is checked against: the run's last one when it
+        is under LISTING_TTL seconds old, else a fresh one."""
+        run = str(grant.get("tokenHash", ""))
+        held = self.listings.get((run, name, fingerprint(svc)))
+        if held and time.monotonic() - held[0] < LISTING_TTL:
+            return held[1]
+        return await self._listed(grant, name, svc)
 
     def _refuse(self, grant, name, tool, code, why, arguments=None):
         self.state.record(grant.get("agent", ""), {
@@ -215,8 +233,13 @@ class Gateway:
             # the definition is checked on every call, through the same
             # session the call then rides; only the listing may be retried —
             # a call that failed is never sent twice
-            listed = await self._listed(grant, name, svc)
+            listed = await self._listed_for_call(grant, name, svc)
             found = {t.name: t for t in listed}.get(tool)
+            if found is None or definition_hash(upstream.tool_dict(found)) != approved:
+                # a recent listing may be behind the service: ask once more
+                # before refusing
+                listed = await self._listed(grant, name, svc)
+                found = {t.name: t for t in listed}.get(tool)
             if found is None or definition_hash(upstream.tool_dict(found)) != approved:
                 return self._refuse(grant, name, tool, "tool-changed",
                                     "the tool's definition changed since it was "
@@ -248,16 +271,40 @@ class Gateway:
             code = "sign-in-needed" if upstream.sign_in_needed(exc) else "upstream-error"
             return self._refuse(grant, name, tool, code, upstream.describe(exc), arguments)
         size = len(result.model_dump_json())
-        if size > self.max_result:
-            return self._refuse(grant, name, tool, "result-too-large",
-                                f"the result is {size} bytes; the limit is "
-                                f"{self.max_result}", arguments)
+        truncated = size > self.max_result
+        if truncated:
+            result = self._truncated(result, size)
         self.state.record(grant.get("agent", ""), {
             "service": name, "tool": tool,
-            "outcome": "error" if result.is_error else "ok",
+            "outcome": "truncated" if truncated else "error" if result.is_error else "ok",
             "ms": int((time.monotonic() - started) * 1000), "bytes": size,
             "arguments": arguments})
         return result
+
+    def _truncated(self, result, size: int):
+        """A result over the limit, cut rather than refused: its text up to
+        the limit and a line saying so. Anything but text is left out, said
+        in the same line; structured content is dropped."""
+        text, left_out = [], 0
+        for part in result.content:
+            if getattr(part, "type", "") == "text":
+                text.append(part.text)
+            else:
+                left_out += 1
+        body = "\n".join(text).encode("utf-8")[: max(self.max_result - 512, 0)]
+        note = (f"\n[bench's MCP gateway cut this result: {size} bytes, more than the "
+                f"{self.max_result}-byte limit"
+                + (f"; {left_out} non-text part(s) left out" if left_out else "") + "]")
+        structured = getattr(result, "structured_content", None) is not None
+        if structured:
+            # a tool with an output schema must answer with structured
+            # content, which cannot be cut and still mean anything: the run
+            # is told the result was too large, as an error it can read
+            note += "; its structured result is too large to pass on"
+        return types.CallToolResult(
+            content=[types.TextContent(type="text",
+                                       text=body.decode("utf-8", errors="ignore") + note)],
+            is_error=bool(result.is_error or structured))
 
     # ── HTTP ─────────────────────────────────────────────────────────
     def _host_ok(self, scope) -> bool:
