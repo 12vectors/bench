@@ -137,6 +137,18 @@ class Gateway(unittest.TestCase):
             self.services[name]["auth"] = {
                 "kind": "oauth", "scopes": ["notes"], "tokenEndpoint": f"{base}/token",
                 "resource": f"{base}/mcp"}
+        elif kind == "confidential":
+            self.services[name]["auth"] = {
+                "kind": "oauth", "scopes": ["notes"], "tokenEndpoint": f"{base}/token",
+                "resource": f"{base}/mcp", "registration": "pre-registered",
+                "clientId": "bench-fixture", "clientAuth": "client_secret_basic"}
+        elif kind == "legacy":
+            # what discovery saved: no protected-resource metadata, so no
+            # resource, and the token endpoint from the origin's metadata
+            self.services[name]["auth"] = {"kind": "oauth", "scopes": ["notes"],
+                                           "issuer": base}
+        elif kind == "sse":
+            self.services[name].update(url=f"{base}/sse", transport="sse")
         (self.state / "gateway.json").write_text(
             json.dumps({"v": 1, "services": self.services}))
         return port
@@ -167,11 +179,14 @@ class Gateway(unittest.TestCase):
         except urllib.error.HTTPError as exc:
             return exc.code, json.loads(exc.read() or b"{}")
 
-    def sign_in(self, name):
+    def begin(self, name):
         code, begun = self.control("oauth/begin", {"service": name, "redirectUri": REDIRECT})
         self.assertEqual(code, 200, begun)
         self.assertTrue(begun.get("ok"), begun)
-        # the "browser": the fixture approves at once and redirects
+        return begun
+
+    def browse(self, begun) -> dict:
+        """The "browser": the fixture approves at once and redirects."""
         opener = urllib.request.build_opener(_NoRedirect)
         try:
             opener.open(begun["authorizationUrl"], timeout=20)
@@ -179,10 +194,24 @@ class Gateway(unittest.TestCase):
         except urllib.error.HTTPError as exc:
             location = exc.headers["Location"]
         self.assertTrue(location.startswith(REDIRECT), location)
-        query = urllib.parse.parse_qs(urllib.parse.urlparse(location).query)
+        return urllib.parse.parse_qs(urllib.parse.urlparse(location).query)
+
+    def sign_in(self, name):
+        query = self.browse(self.begin(name))
         code, done = self.control("oauth/complete", {"state": query["state"][0],
                                                      "code": query["code"][0]})
         self.assertTrue(done.get("ok"), done)
+
+    def fixture(self, port, path, post=False) -> str:
+        request = urllib.request.Request(f"http://127.0.0.1:{port}{path}",
+                                         data=b"" if post else None,
+                                         method="POST" if post else "GET")
+        with urllib.request.urlopen(request, timeout=10) as answer:
+            return answer.read().decode()
+
+    def status_of(self, name) -> dict:
+        _, status = self.control("status")
+        return status["services"][name]
 
     def grant(self, token, tools: dict, *, expires=600, agent="card-7-1"):
         digest = hashlib.sha256(token.encode()).hexdigest()
@@ -198,10 +227,13 @@ class Gateway(unittest.TestCase):
         self.assertEqual(code, 200, listing)
         return {t["name"]: t["sha256"] for t in listing["tools"]}
 
-    def agent(self, name, token, calls=()):
-        done = subprocess.run(
+    def agent_raw(self, name, token, calls=()):
+        return subprocess.run(
             [PYTHON, "-I", "-c", AGENT, f"http://127.0.0.1:{self.gw_port}/r/{name}/mcp",
              token, json.dumps(list(calls))], capture_output=True, text=True, timeout=120)
+
+    def agent(self, name, token, calls=()):
+        done = self.agent_raw(name, token, calls)
         self.assertEqual(done.returncode, 0, done.stderr[-2000:])
         return json.loads(done.stdout)
 
@@ -236,6 +268,133 @@ class Gateway(unittest.TestCase):
         seen = self.agent("notes", "run-1", [["get_note", {"id": "1"}]])
         self.assertEqual(seen["tools"], ["get_note"])
         self.assertEqual(seen["get_note"], {"error": False, "text": "first note"})
+
+    # ── the services the adversarial review named (task: round 3) ────
+    def test_a_client_registered_in_advance_signs_in_and_renews_with_basic(self):
+        port = self.service("conf", "confidential")
+        self.gateway()
+        _, found = self.control("discover", {"url": f"http://127.0.0.1:{port}/mcp"})
+        self.assertEqual((found["auth"], found["registration"]), ("oauth", "pre-registered"), found)
+        self.assertIn("client_secret_basic", found["authMethods"])
+        code, begun = self.control("oauth/begin", {"service": "conf", "redirectUri": REDIRECT})
+        self.assertEqual((begun["ok"], begun["code"]), (False, "client-needed"), begun)
+        self.assertIn("client secret", begun["why"])
+        code, _ = self.control("secret/conf", {"clientSecret": "fixture-secret"})
+        self.assertEqual(code, 200)
+        self.assertTrue(self.status_of("conf")["clientSecret"])
+        self.sign_in("conf")
+        self.assertTrue(self.status_of("conf")["signedIn"])
+        _, renewed = self.control("oauth/renew", {"service": "conf"})
+        self.assertTrue(renewed["ok"], renewed)   # HTTP Basic at the token endpoint
+        tools = self.approved("conf")
+        self.grant("run-1", {"conf": {"get_note": tools["get_note"]}})
+        seen = self.agent("conf", "run-1", [["get_note", {"id": "1"}]])
+        self.assertEqual(seen["get_note"]["text"], "first note")
+        # signing out keeps the secret the operator entered
+        self.control("oauth/forget", {"service": "conf"})
+        status = self.status_of("conf")
+        self.assertFalse(status["signedIn"])
+        self.assertTrue(status["clientSecret"])
+
+    def test_a_legacy_service_is_discovered_and_signs_in(self):
+        port = self.service("old", "legacy")
+        self.gateway()
+        _, found = self.control("discover", {"url": f"http://127.0.0.1:{port}/mcp"})
+        self.assertEqual(found["auth"], "oauth", found)
+        self.assertTrue(found["legacy"])
+        self.assertEqual(found["registration"], "dynamic")
+        self.sign_in("old")
+        tools = self.approved("old")
+        self.grant("run-1", {"old": {"get_note": tools["get_note"]}})
+        self.assertEqual(self.agent("old", "run-1", [["get_note", {"id": "1"}]])
+                         ["get_note"]["text"], "first note")
+
+    def test_discovery_follows_a_redirect_and_finds_an_sse_service(self):
+        port = self.service("notes", "open")
+        sse = self.service("legacy-sse", "sse")
+        self.gateway()
+        _, found = self.control("discover", {"url": f"http://127.0.0.1:{port}/moved"})
+        self.assertEqual((found["auth"], found["url"]), ("none", f"http://127.0.0.1:{port}/mcp"), found)
+        _, found = self.control("discover", {"url": f"http://127.0.0.1:{sse}/sse"})
+        self.assertEqual((found["transport"], found["auth"]), ("sse", "none"), found)
+        tools = self.approved("legacy-sse")
+        self.grant("run-1", {"legacy-sse": {"get_note": tools["get_note"]}})
+        self.assertEqual(self.agent("legacy-sse", "run-1", [["get_note", {"id": "1"}]])
+                         ["get_note"]["text"], "first note")
+
+    def test_a_refused_token_is_refreshed_once_and_the_call_goes_through(self):
+        port = self.service("notes", "oauth")
+        self.gateway()
+        self.sign_in("notes")
+        tools = self.approved("notes")
+        self.grant("run-1", {"notes": {"get_note": tools["get_note"]}})
+        self.agent("notes", "run-1", [["get_note", {"id": "1"}]])
+        self.fixture(port, "/revoke-access", post=True)       # every access token dies
+        seen = self.agent("notes", "run-1", [["get_note", {"id": "1"}]])
+        self.assertEqual(seen["get_note"], {"error": False, "text": "first note"})
+        self.assertEqual(self.fixture(port, "/stats"), "1", "refreshed exactly once")
+        status = self.status_of("notes")
+        self.assertTrue(status["signedIn"])
+        self.assertIsNone(status["rejected"])
+
+    def test_a_token_with_no_lifetime_stays_signed_in_and_renews_when_refused(self):
+        port = self.service("notes", "oauth", lifetime=0)
+        self.gateway()
+        self.sign_in("notes")
+        status = self.status_of("notes")
+        self.assertTrue(status["signedIn"])
+        self.assertFalse(status["expiryKnown"])
+        self.assertIsNone(status["expiresAt"])
+        tools = self.approved("notes")
+        self.grant("run-1", {"notes": {"get_note": tools["get_note"]}})
+        self.fixture(port, "/revoke-access", post=True)
+        seen = self.agent("notes", "run-1", [["get_note", {"id": "1"}]])
+        self.assertEqual(seen["get_note"]["text"], "first note")
+        self.assertEqual(self.fixture(port, "/stats"), "1")
+
+    def test_a_declined_sign_in_changes_nothing(self):
+        self.service("notes", "oauth")
+        self.gateway()
+        self.sign_in("notes")
+        tools = self.approved("notes")
+        begun = self.begin("notes")                       # sign in again …
+        self.assertTrue(self.status_of("notes")["signedIn"], "the working tokens are kept")
+        code, done = self.control("oauth/complete", {"state": begun["state"],
+                                                      "error": "access_denied"})
+        self.assertEqual(done["code"], "declined", done)
+        deadline = time.time() + 10
+        while self.status_of("notes")["pending"] and time.time() < deadline:
+            time.sleep(0.1)
+        status = self.status_of("notes")
+        self.assertFalse(status["pending"], "the waiting sign-in ended")
+        self.assertTrue(status["signedIn"])
+        self.assertFalse(status["lastFlow"]["ok"])
+        self.grant("run-1", {"notes": {"get_note": tools["get_note"]}})
+        self.assertEqual(self.agent("notes", "run-1", [["get_note", {"id": "1"}]])
+                         ["get_note"]["text"], "first note")
+
+    def test_a_scope_a_call_was_refused_for_is_asked_for_next_time(self):
+        port = self.service("notes", "oauth")
+        self.gateway()
+        self.sign_in("notes")
+        self.assertEqual(self.fixture(port, "/last-scope"), "notes",
+                         "the operator's scopes, not everything advertised")
+        tools = self.approved("notes")
+        self.grant("run-1", {"notes": {"get_note": tools["get_note"]}})
+        self.fixture(port, "/require-scope", post=True)
+        done = self.agent_raw("notes", "run-1", [["get_note", {"id": "1"}]])
+        self.assertNotEqual(done.returncode, 0, "the listing fails, saying why")
+        self.assertIn("needs the scope notes extra", done.stderr)
+        status = self.status_of("notes")
+        self.assertEqual(status["needsScope"], "notes extra")
+        self.assertFalse(status["signedIn"])
+        self.sign_in("notes")
+        self.assertEqual(set(self.fixture(port, "/last-scope").split()), {"notes", "extra"})
+        status = self.status_of("notes")
+        self.assertIsNone(status["needsScope"])
+        self.assertTrue(status["signedIn"])
+        self.assertEqual(self.agent("notes", "run-1", [["get_note", {"id": "1"}]])
+                         ["get_note"]["text"], "first note")
 
     def initializes(self, port) -> int:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/initializes", timeout=10) as r:

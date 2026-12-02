@@ -1,5 +1,284 @@
 # MCP services for bench agents: registry, OAuth, gateway and prompt manifest
 
+# Round 3 — card-level MCP requirement, and hardening after an adversarial review
+
+## Context
+
+The user asked for a card-level MCP requirement, then for an adversarial
+critique of how sign-in, discovery and tooling are handled. An independent
+review was run over the code. I checked its key claims myself, and they hold.
+Some real services cannot be signed in to at all, some are mislabelled, and
+tokens are not renewed the way AGENTS.md says. This round fixes those before
+adding a requirement that would depend on them. The parts are in priority
+order, and each part is one commit.
+
+## Part 1 — signing in to real services (the review's items 1, 2, 4, 5, 6, 9)
+
+**Clients registered ahead of time, as GitHub, Google, Slack and Atlassian
+require.**
+- `oauth.py:225` already accepts `client`, but nothing feeds it: the route
+  sends no client (`routes.py:2601`) and the form has no fields for one.
+- Add to the + Add form a "Client registration" choice:
+  - Automatic (dynamic registration);
+  - Registered in advance (client id, client secret, token endpoint auth
+    method: `none`, `client_secret_post` or `client_secret_basic`).
+- Discovery preselects one; the operator can change it.
+- The secret goes once to the gateway's token store, as API keys do. The
+  registry keeps only the client id, the method and a `hasSecret` flag.
+- The form shows the exact redirect URI to register at the provider, with a
+  Copy button.
+- `private_key_jwt` is listed as not supported.
+
+**Client-ID metadata documents.** AGENTS.md claims them, but nothing builds
+them, and a loopback board cannot host one. Correct the docs. Discovery
+reports `cimd` as "not supported here; use a client registered in advance".
+
+**Renewal that works.**
+- When loading tokens, set the SDK's expiry from `obtainedAt + expires_in`
+  (Storage/FreshProvider). Today the SDK's `_initialize` leaves
+  `token_expiry_time` unset, so it never refreshes.
+- On an upstream 401: refresh once and retry the call once. Only then report
+  `sign-in-needed`.
+- `renew()` uses the client's own `token_endpoint_auth_method` (basic or post),
+  not always the post body.
+- A token with no `expires_in` is treated as unknown expiry, not as forever
+  valid. Keep it until a 401 proves it dead, then refresh.
+- A failed refresh keeps `signedIn` true while the token is still within its
+  lifetime, and shows "renewal failing". `invalid_grant` stops retrying and
+  reads "sign-in needed".
+- Refresh-token rotation: store the new refresh token whenever one is
+  returned.
+
+**Signing in again keeps the working tokens until it succeeds.**
+- `begin` no longer pops the tokens; `complete` replaces them.
+- `error=` at the callback (e.g. `access_denied`) is POSTed to `oauth/complete`,
+  which cancels the pending flow and says why.
+
+**The sign-in tab is not blocked as a popup.**
+- Open a blank tab synchronously on the click, then set its location once
+  `begin` answers.
+- If the browser blocks it, show the authorization URL as a link: "Open the
+  sign-in page".
+
+**Scopes.**
+- An editable scope field, prefilled from discovery and stored in the
+  registry. When set, it overrides the SDK's "every supported scope" choice.
+- A 403 `insufficient_scope` records the requested scope on the service, and
+  the row says "needs scope X — sign in again". The next sign-in asks for the
+  union.
+
+## Part 2 — discovery, transports and redirects (the review's items 3, 12, 14)
+
+**Discovery covers the servers it currently mislabels.**
+- Follow 3xx (same scheme, at most 3 hops) before classifying, and save the
+  final URL.
+- No protected-resource metadata: try the older spec's authorization-server
+  metadata at the MCP origin before falling back to "API key".
+- A 405 on POST: try SSE (GET with `text/event-stream`). If that works,
+  transport `sse`.
+- A 400 or 406 on the bare probe: report "answered, but not as expected —
+  choose the authentication yourself", not a dead end.
+- Guard every metadata GET (no 500s).
+- A server that answers without a credential is labelled "no authentication
+  required to connect — some tools may still ask for sign-in". The operator
+  can still choose OAuth or an API key.
+
+**The operator can override everything discovery guessed.** Auth kind (none,
+OAuth, API key) and transport (HTTP, SSE, stdio) are editable choices,
+preselected by discovery, not locked.
+
+**API keys in other places.** `header` auth already takes a header name; add a
+`Bearer` prefix toggle. A key in a query string is listed as not supported,
+because it would sit in URLs and logs.
+
+**Redirects.**
+- New `BOARD_MCP_REDIRECT_BASE` (in `.env.example`):
+  - unset: the redirect is `http://127.0.0.1:<board port>` (RFC 8252
+    loopback), not the page's Origin. A board opened via `localhost`, a proxy
+    or a phone still redirects to loopback, so the sign-in must complete on
+    the board's own machine, and the form says so.
+  - set (e.g. `https://bench.example.ts.net`): that origin is used, it must be
+    https or loopback, and it is checked against `BOARD_ALLOWED_ORIGINS`.
+- The client is re-registered only when this value changes, not on every
+  origin.
+- When the redirect base changed, a client registered in advance says "the
+  redirect URI changed — update it at the provider".
+
+**The gateway port follows `start.sh`'s rule.** Use the configured port when
+it is free; otherwise take the next free one and persist it to `.env`, so two
+installs do not collide.
+
+## Part 3 — tools (the review's items 7, 8, 10, 13)
+
+**Read/write defaults.**
+- A tool defaults to **Writes**. The server's hint is shown as "the service
+  says it only reads"; it is not trusted.
+- A read-only role gets a tool only once the operator marks it Reads.
+
+**Tool names the harness can call.**
+- A live tool whose name falls outside `[A-Za-z0-9_-]`, or whose full harness
+  name would exceed 64 characters, is shown as "unusable on <harness>: name"
+  and cannot be ticked. It no longer fails the whole Save.
+- Service names are capped so `mcp__<svc>__` leaves room for a tool name.
+
+**opencode** is given services only once its adapter declares
+`mcp-isolation` enforced. Until then, `plan()` omits them with
+"opencode cannot be isolated from your own MCP servers".
+
+**Gateway behaviour.**
+- `tools/call` reuses the session's last tool listing (with a TTL, and
+  re-listed after `tools/list_changed`) instead of re-listing before every
+  call.
+- Per-run sessions go from 4 to 8.
+- An oversized result is truncated with a marker, not refused.
+- Scrub `refreshError` and `lastFlow.why` (item 11).
+- Out of scope and documented as such: resources, prompts, progress and
+  cancellation passthrough, and elicitation.
+
+## Part 4 — the card-level requirement (amended by the review's items 15–21)
+
+```
+- tool, required: mcp github/get_issue — reads the bug report
+- tool, optional: mcp notes
+```
+
+**The tool kind.**
+- Add `"mcp"` to `TOOL_KINDS` in `inputs.py`, as `mcp <service>[/<tool>]`.
+- The tool alphabet is the same as Part 3's usable names.
+- As with every other kind, nothing is granted because a card asks.
+
+**One resolver through a hook.**
+- `inputs.MCP_PLAN` is set by `board.wire()` to `mcpservice.plan`, the very
+  function `mcpservice.attach` freezes into the manifest. That follows the
+  `doctor.INSPECT_HOOKS` precedent.
+- Left unwired, the row is blocked: it fails closed.
+
+**`plan()` / `usable()` become stricter, and that helps visibility too.**
+- A tool the gateway reports drifted, or a service whose last error is
+  `sign-in-needed`, is omitted from the grant with that reason.
+
+**The `_tool_row` for `mcp` checks the registry first,** so a stopped gateway
+never masks the real reason. The order:
+
+| # | Situation | Why | Remedy |
+| --- | --- | --- | --- |
+| 1 | Not registered | — | add it in Settings → MCP services |
+| 2 | Disabled | — | enable it |
+| 3 | Role not visible | — | add the role |
+| 4 | Tool not approved, or disabled | — | Review tools |
+| 5 | Write tool for a read-only role | — | none: the role table is not widened |
+| 6 | Drifted | — | Review tools |
+| 7 | Omitted by `plan()` | its reason (sign-in, gateway, secrets, harness) | — |
+| 8 | Granted | — | — |
+
+- When granted, the row is **available**, and `how` gives the exact name the
+  harness calls.
+
+**Volatile and static are told apart.**
+- Rows 1–6 (configuration) read **blocked**.
+- Row 7's runtime reasons (gateway not running or still starting, renewal
+  failing, sign-in needed) also read **blocked** at launch. For the move into
+  In Progress (`move_refusal`) they read **unchecked**, with the reason: a
+  person's move is not refused because a gateway is momentarily down, but the
+  launch is.
+
+**Cost on `/api/state`.**
+- `inputs.board()` computes one `plan()` per intent per pass. It is memoised
+  in the pass, like the profile already is.
+- `mcpservice.status()` gains a lock and a short timeout, and on a miss it
+  serves the stale value while it refreshes. The board read never blocks on
+  the gateway.
+
+**Held at launch.**
+- `inputs.confirm_tools(found)` runs right after `mcpservice.attach` in
+  `agents._profiled`, before `profiles.require` and the pin. Every required
+  `mcp` row must be in the frozen grant. If one is not, `NotReady` (nothing
+  started).
+
+**The prompt.** The existing tool list prints `available — call
+`mcp__github__get_issue``.
+
+**Out of scope, and said so in the docs:**
+- a required tool lost mid-run (expiry, drift) is not detected during the
+  run; the gateway refuses the call and the audit shows it;
+- phase cards read not-applicable, and members carry their own requirements.
+
+**Docs and help:**
+- AGENTS.md: the "Required information" tool list and the MCP section;
+- `seed/task-template.md`;
+- `web/views/detail/sections.js`;
+- regenerate the manifest (`assets.py --write`).
+
+## Tests
+
+**Gateway** (`tests/test_mcp_gateway.py`). Extend the fixture servers in
+`tests/fixtures/mcp/servers.py`:
+- a **pre-registered confidential** authorization server (no
+  `registration_endpoint`, `client_secret_basic` only);
+- a **legacy** server (authorization-server metadata at the origin, no
+  protected-resource metadata);
+- a **redirecting** `/mcp` → `/mcp/`;
+- an **SSE-only** server (405 on POST);
+- tokens with **no `expires_in`** and with **refresh rotation**;
+- a server that returns **401 once** mid-session;
+- a **403 `insufficient_scope`**;
+- a **declined sign-in** (`error=access_denied`).
+
+Each must sign in, call, renew and fail exactly as Part 1 and Part 2 say.
+
+**Stdlib.**
+- `test_mcp_policy`:
+  - client fields: no secret in the registry;
+  - the redirect base rules;
+  - the opencode isolation gate;
+  - unusable tool names;
+  - `Writes` by default;
+  - drift and sign-in reasons in `plan()`.
+- `test_card_inputs`:
+  - every row of the Part 4 table;
+  - optional stays ready;
+  - move versus launch: unchecked versus blocked;
+  - unwired fails closed;
+  - one plan per `board()` pass.
+- An `agents._profiled` launch with a grant that lapsed between readiness and
+  attach is refused, and nothing is pinned.
+
+**Browser** (`case_mcp_services.py`):
+- add a pre-registered service: the redirect URI is shown and copied, and
+  client fields are entered;
+- a declined sign-in keeps the old tokens;
+- the blocked-popup fallback link;
+- a card naming a required MCP tool reads Available, then Blocked after the
+  service is disabled.
+
+**Live.** Re-run `develop/mcp-probe.py --approve-real-agent` once, since the
+gateway's call path changes.
+
+## Verification
+
+- Run `tests.test_mcp_policy`, `tests.test_card_inputs`,
+  `tests.test_architecture`, `tests.test_http_routes`, `tests.test_templates`
+  and `tests.test_attention`.
+- Run the gateway suite with `BENCH_MCP_TEST_PYTHON`.
+- Run the browser case.
+- Run the full suite. The known environmental failures are rsync, IPv6, and
+  gate_compare at HEAD~1.
+- Commit Parts 1–4 separately, then push to `claude/epic-ritchie-n6lhx3`.
+
+## Not covered, and said so
+
+- `private_key_jwt`, and other client authentication by signed assertion.
+- Client-ID metadata documents.
+- API keys in a query string.
+- Several accounts for one service. Workaround: register it twice under two
+  names.
+- MCP resources and prompts.
+- Progress and cancellation passthrough.
+- Elicitation.
+- Detecting mid-run loss of a required tool.
+- OS sandboxing of stdio programs.
+
+
 # Round 2 — finishing it (tiers 1 and 2)
 
 ## Context

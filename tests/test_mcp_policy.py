@@ -503,5 +503,87 @@ class StopScript(Isolated):
                          "an alive, unexpired grant counts; a gone process does not")
 
 
+class SignInConfiguration(Isolated):
+    """Round 3: clients registered in advance, where a sign-in returns,
+    and a gateway port somebody else holds."""
+
+    def oauth(self, **auth):
+        return service(auth={"kind": "oauth", "scopes": ["notes"], **auth})
+
+    def codes(self, entry):
+        return {p["field"].split(".", 1)[1] for p in mcppolicy.validate_service(entry)}
+
+    def test_a_pre_registered_client_names_its_id_and_method_and_no_secret(self):
+        ok = self.oauth(registration="pre-registered", clientId="bench-fixture",
+                        clientAuth="client_secret_basic")
+        self.assertEqual(mcppolicy.validate_service(ok), [])
+        self.assertIn("auth.clientId", self.codes(self.oauth(registration="pre-registered")))
+        self.assertIn("auth.clientAuth", self.codes(self.oauth(
+            registration="pre-registered", clientId="x", clientAuth="private_key_jwt")))
+        self.assertIn("auth.registration", self.codes(self.oauth(registration="metadata-document")))
+        self.assertIn("auth.clientSecret", self.codes(self.oauth(
+            registration="pre-registered", clientId="x", clientAuth="client_secret_post",
+            clientSecret="hunter2")))
+
+    def test_the_page_cannot_put_client_fields_on_a_dynamic_client(self):
+        import routes  # noqa: PLC0415
+        entry = routes._mcp_entry({"name": "n", "url": "https://x.example/mcp",
+                                   "auth": {"kind": "oauth", "registration": "dynamic",
+                                            "clientId": "x", "clientAuth": "none",
+                                            "clientSecret": "s"}}, None)
+        self.assertNotIn("clientId", entry["auth"])
+        self.assertNotIn("clientSecret", entry["auth"])
+        entry = routes._mcp_entry({"name": "n", "url": "https://x.example/mcp",
+                                   "auth": {"kind": "oauth", "registration": "pre-registered",
+                                            "clientId": "x", "clientAuth": "none",
+                                            "clientSecret": "s"}}, None)
+        self.assertEqual((entry["auth"]["clientId"], entry["auth"]["clientAuth"]), ("x", "none"))
+        self.assertNotIn("clientSecret", entry["auth"], "a secret never reaches the registry")
+
+    def redirect(self, value, allowed=frozenset()):
+        self.addCleanup(setattr, mcpservice, "REDIRECT_BASE", mcpservice.REDIRECT_BASE)
+        self.addCleanup(setattr, config, "ALLOWED_ORIGINS", config.ALLOWED_ORIGINS)
+        mcpservice.REDIRECT_BASE = value
+        config.ALLOWED_ORIGINS = allowed
+        return mcpservice.redirect_base()
+
+    def test_a_sign_in_returns_to_loopback_unless_an_allowed_https_origin_is_named(self):
+        import state  # noqa: PLC0415
+        loopback = f"http://127.0.0.1:{state.serve_port}"
+        self.assertEqual(self.redirect(""), (loopback, None))
+        self.assertTrue(mcpservice.redirect_uri().endswith("/settings/mcp/callback"))
+        base, why = self.redirect("http://bench.example.ts.net")
+        self.assertEqual(base, loopback)
+        self.assertIn("https", why)
+        base, why = self.redirect("https://bench.example.ts.net")
+        self.assertEqual(base, loopback)
+        self.assertIn("BOARD_ALLOWED_ORIGINS", why)
+        self.assertEqual(self.redirect("https://bench.example.ts.net",
+                                       frozenset({("https", "bench.example.ts.net", 443)})),
+                         ("https://bench.example.ts.net", None))
+        self.assertEqual(self.redirect("http://localhost:9000"), ("http://localhost:9000", None))
+        base, why = self.redirect("https://bench.example.ts.net/path")
+        self.assertIn("nothing else", why)
+
+    def test_a_held_gateway_port_moves_to_a_free_one_and_is_written_down(self):
+        import socket  # noqa: PLC0415
+        self.addCleanup(setattr, mcpservice, "PORT", mcpservice.PORT)
+        holder = socket.socket()
+        self.addCleanup(holder.close)
+        holder.bind(("127.0.0.1", 0))
+        holder.listen()
+        held = holder.getsockname()[1]
+        mcpservice.PORT = held
+        config.LOCAL.mkdir(parents=True, exist_ok=True)
+        (config.LOCAL / ".env").write_text("BOARD_PORT=26071\n# keep me\n")
+        port, moved = mcpservice._choose_port()
+        self.assertNotEqual(port, held)
+        self.assertIn(str(held), moved)
+        text = (config.LOCAL / ".env").read_text()
+        self.assertIn(f"BOARD_MCP_PORT={port}", text)
+        self.assertIn("# keep me", text)
+        self.assertEqual(mcpservice._choose_port(), (port, None), "a free port is kept as it is")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -14,7 +14,9 @@ and `set_enabled`, each held to the revision the page read.
             "env": {"NAME": "literal" | {"secret": true}},
             "acknowledged": ["runs-program"]   (no url; auth none)
         "auth": {"kind": "oauth", "scopes": [...], "issuer": ..., "tokenEndpoint": ...,
-                 "resource": ..., "registration": "dynamic"}
+                 "resource": ..., "registration": "dynamic" | "pre-registered",
+                 "clientId": ..., "clientAuth": "none" | "client_secret_post"
+                 | "client_secret_basic"}   (the secret is never here)
               | {"kind": "header", "header": "Authorization", "prefix": "Bearer"}
               | {"kind": "none"},
         "description": "one line, written by the operator",
@@ -63,6 +65,9 @@ ROLES: dict[str, tuple[str, tuple[str, ...], bool]] = {
     "brain": ("Brain / knowledge", ("brain",), True),
 }
 AUTH_KINDS = ("oauth", "header", "none")
+REGISTRATIONS = ("dynamic", "pre-registered")
+CLIENT_AUTH = ("none", "client_secret_post", "client_secret_basic")
+CLIENT_ID_RE = re.compile(r"^[\x21-\x7e]{1,256}$")
 TRANSPORTS = ("http", "sse", "stdio")
 # a stdio service runs a program on this machine: saving one needs that
 # acknowledged, as a preview's risky configuration does
@@ -229,6 +234,28 @@ def validate_service(svc: dict, at: str = "service") -> list[dict]:
             if value is not None and (not isinstance(value, str)
                                       or urlparse(value).scheme not in ("https", "http")):
                 no("auth", f"auth.{key}", f"{key} is an http(s) URL")
+        registration = auth.get("registration", "dynamic")
+        if registration not in REGISTRATIONS:
+            no("auth", "auth.registration",
+               "the client is registered dynamically, or at the provider in advance "
+               "(a client-ID metadata document is not supported: a board on loopback "
+               "cannot publish one)")
+        elif registration == "pre-registered":
+            client_id = auth.get("clientId")
+            if not isinstance(client_id, str) or not CLIENT_ID_RE.match(client_id):
+                no("auth", "auth.clientId", "a pre-registered client names its client id "
+                                            "(printable, no spaces, at most 256 characters)")
+            elif redact.looks_secret(client_id) and len(client_id) > 40:
+                no("auth", "auth.clientId", "that looks like a secret: the client secret "
+                                            "goes in its own field, to the token store")
+            if auth.get("clientAuth", "none") not in CLIENT_AUTH:
+                no("auth", "auth.clientAuth",
+                   f"the token endpoint authenticates the client by one of "
+                   f"{', '.join(CLIENT_AUTH)} (private_key_jwt is not supported)")
+        for key in ("clientSecret", "client_secret", "secret"):
+            if key in auth:
+                no("auth", f"auth.{key}", "a client secret is never kept in the registry: "
+                                          "it goes to the gateway's token store")
     for key in ("description", "usage"):
         value = svc.get(key, "")
         if not isinstance(value, str) or len(value) > LIMITS[key]:

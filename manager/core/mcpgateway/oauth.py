@@ -5,17 +5,28 @@
                protected-resource metadata → RFC 8414 / OIDC metadata)?
                Nothing is stored.
     begin      start the authorization-code flow with PKCE through the
-               SDK's OAuthClientProvider: dynamic client registration (or
-               a client-ID metadata document, or a client the operator
-               pre-registered), then an authorization URL for a person to
-               open. The redirect goes to the board's own origin
+               SDK's OAuthClientProvider: dynamic client registration, or a
+               client the operator registered at the provider in advance
+               (its id, its secret from the token store, and how the token
+               endpoint authenticates it: none, client_secret_post or
+               client_secret_basic). Then an authorization URL for a person
+               to open. The redirect goes to the board
                (/settings/mcp/callback), whose page posts the code back.
-    complete   hand the code to the waiting flow; the SDK exchanges it and
-               the tokens land in the token store — never anywhere else.
+               The tokens already held are kept until the new ones arrive:
+               a sign-in that is declined or abandoned changes nothing.
+    complete   hand the code (or the provider's error) to the waiting flow;
+               the SDK exchanges it and the tokens land in the token store —
+               never anywhere else.
     renew      a beat that refreshes every token before it expires (80 % of
                its lifetime, or 5 minutes before, whichever comes first),
-               with backoff. A refresh that fails leaves the service
-               "sign-in needed", said on the board.
+               with backoff; and once, on demand, when an upstream rejects a
+               token (`refresh_on_reject`). A refresh the server refuses
+               (invalid_grant) needs a person to sign in again; one that
+               fails for any other reason is retried, and the service stays
+               signed in while its token is within its lifetime.
+
+Not supported, and said so: private_key_jwt client authentication, and
+client-ID metadata documents (a loopback board cannot publish one).
 
 Agent calls use a provider that can never start an interactive flow: a
 service whose tokens cannot be refreshed answers `sign-in-needed` rather
@@ -24,11 +35,13 @@ than leaving a run waiting for a person.
 
 from __future__ import annotations
 
+import base64
 import contextlib
+import contextvars
 import json
 import secrets
 import time
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 import anyio
 import httpx2
@@ -36,6 +49,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from mcp.client.auth import OAuthClientProvider
+from mcp.client.auth import oauth2 as _oauth2
 from mcp.client.auth import utils as authutils
 from mcp.shared.auth import (AuthorizationCodeResult, OAuthClientInformationFull,
                              OAuthClientMetadata, OAuthMetadata, OAuthToken,
@@ -43,6 +57,7 @@ from mcp.shared.auth import (AuthorizationCodeResult, OAuthClientInformationFull
 
 import upstream
 from gwstate import NAME_RE
+from scrub import scrub
 
 CALLBACK_PATH = "/settings/mcp/callback"
 SIGN_IN_WAIT = 600          # seconds a person has to finish signing in
@@ -53,10 +68,23 @@ RENEW_MARGIN = 300
 
 class Storage:
     """The SDK's TokenStorage, over bench's token store. Adds when tokens
-    were obtained, so expiry survives a gateway restart."""
+    were obtained, so expiry survives a gateway restart.
 
-    def __init__(self, gateway, name: str):
+    `staged` (an interactive sign-in): the tokens held are not offered to
+    the flow, and a client it registers is kept in hand — both land in the
+    store together, only when new tokens arrive. A sign-in that fails,
+    is declined or is abandoned leaves the store as it was.
+    `client` is a client the operator registered in advance, offered to
+    the flow in place of any stored one.
+    `readonly_client` (agent calls): the flow can never register a client
+    of its own — an agent's request must not replace the operator's."""
+
+    def __init__(self, gateway, name: str, *, staged: bool = False,
+                 client: dict | None = None, readonly_client: bool = False):
         self.gateway, self.name = gateway, name
+        self.staged = staged
+        self.pending_client = client
+        self.readonly_client = readonly_client
 
     def _held(self) -> dict:
         store = self.gateway.store
@@ -68,6 +96,8 @@ class Storage:
         self.gateway.store.set(self.name, held)
 
     async def get_tokens(self):
+        if self.staged:
+            return None
         found = self._held().get("tokens")
         return OAuthToken(**found) if found else None
 
@@ -75,17 +105,85 @@ class Storage:
         held = self._held()
         held["tokens"] = tokens.model_dump(mode="json", exclude_none=True)
         held["obtainedAt"] = time.time()
-        held.pop("refreshError", None)
+        for key in ("refreshError", "refreshFatal", "failures", "retryAt", "rejected"):
+            held.pop(key, None)
+        if self.staged and self.pending_client is not None:
+            held["client"] = self.pending_client
+        if held.get("needsScope") and _covers(tokens.scope, held["needsScope"]):
+            held.pop("needsScope")       # the new grant covers what a call asked for
         self._put(held)
 
+    def note_answer(self, response) -> None:
+        """What an upstream said about the token, kept for the status and
+        the next sign-in (agent calls only)."""
+        if response.status_code == 401:
+            reason = "rejected"
+        elif response.status_code == 403 and authutils.extract_field_from_www_auth(
+                response, "error") == "insufficient_scope":
+            reason = "insufficient_scope"
+        else:
+            return
+        store = self.gateway.store
+        if store is None:
+            return
+        held = store.get(self.name) or {}
+        held["rejected"] = {"at": time.time(), "reason": reason}
+        if reason == "insufficient_scope":
+            wanted = authutils.extract_scope_from_www_auth(response)
+            if wanted:
+                held["needsScope"] = _union(held.get("needsScope"), wanted)
+        store.set(self.name, held)
+
     async def get_client_info(self):
-        found = self._held().get("client")
+        found = self.pending_client if self.staged else self._held().get("client")
         return OAuthClientInformationFull(**found) if found else None
 
     async def set_client_info(self, info: OAuthClientInformationFull) -> None:
+        if self.readonly_client:
+            raise upstream.SignInNeeded(f"{self.name}: sign-in needed")
+        found = info.model_dump(mode="json", exclude_none=True)
+        if self.staged:
+            self.pending_client = found
+            return
         held = self._held()
-        held["client"] = info.model_dump(mode="json", exclude_none=True)
+        held["client"] = found
         self._put(held)
+
+
+def _words(scope) -> list[str]:
+    return [w for w in str(scope or "").split() if w]
+
+
+def _union(*scopes) -> str | None:
+    out: list[str] = []
+    for scope in scopes:
+        for word in _words(scope):
+            if word not in out:
+                out.append(word)
+    return " ".join(out) or None
+
+
+def _covers(granted, wanted) -> bool:
+    return set(_words(wanted)) <= set(_words(granted))
+
+
+AUTH_METHODS = ("none", "client_secret_post", "client_secret_basic")
+
+
+def token_auth(client: dict, form: dict, secret: str = "") -> tuple[dict, dict]:
+    """A token request's client authentication, the way the client was
+    registered (RFC 6749 §2.3.1): HTTP Basic, the form body, or none."""
+    method = client.get("token_endpoint_auth_method") or "none"
+    # the operator's stored secret wins: it is the one they last entered
+    secret = secret or client.get("client_secret") or ""
+    form = {**form, "client_id": client["client_id"]}
+    headers = {"Content-Type": "application/x-www-form-urlencoded"}
+    if method == "client_secret_basic" and secret:
+        pair = f"{quote(client['client_id'], safe='')}:{quote(secret, safe='')}"
+        headers["Authorization"] = "Basic " + base64.b64encode(pair.encode()).decode()
+    elif method == "client_secret_post" and secret:
+        form["client_secret"] = secret
+    return form, headers
 
 
 def _metadata(svc: dict, redirect: str) -> OAuthClientMetadata:
@@ -95,6 +193,7 @@ def _metadata(svc: dict, redirect: str) -> OAuthClientMetadata:
         grant_types=["authorization_code", "refresh_token"],
         response_types=["code"], token_endpoint_auth_method="none",
         scope=" ".join(scopes) or None)
+
 
 
 def _valid_redirect(value: str) -> bool:
@@ -108,11 +207,18 @@ def _valid_redirect(value: str) -> bool:
 
 
 class FreshProvider(OAuthClientProvider):
-    """The SDK's provider loads the stored tokens once and keeps them. A
-    pooled session lives across the gateway's own renewals, so before each
-    request this one reloads from the store when the store holds another
-    access token than the one in hand — a renewal reaches open sessions,
-    and a refresh token the renewal rotated is never used stale."""
+    """For agent calls. The SDK's provider loads the stored tokens once and
+    keeps them. A pooled session lives across the gateway's own renewals,
+    so before each request this one reloads from the store when the store
+    holds another access token than the one in hand — a renewal reaches
+    open sessions, and a refresh token the renewal rotated is never used
+    stale.
+
+    It also notes what the upstream said about the token: a 401 on the
+    request itself (the token was rejected — the gateway refreshes once and
+    retries, `OAuth.refresh_on_reject`), and a 403 `insufficient_scope`
+    (the scope a call needs, which the next sign-in asks for). Neither is
+    acted on here: this provider can never start an interactive flow."""
 
     async def _auth_flow(self, request):
         held = await self.context.storage.get_tokens()
@@ -124,9 +230,33 @@ class FreshProvider(OAuthClientProvider):
             outgoing = await flow.__anext__()
             while True:
                 incoming = yield outgoing
+                if outgoing is request or outgoing.url == request.url:
+                    self.context.storage.note_answer(incoming)
                 outgoing = await flow.asend(incoming)
         except StopAsyncIteration:
             return
+
+
+# The scope an interactive sign-in asks for. The SDK chooses it (the
+# WWW-Authenticate scope, else everything the service advertises) before it
+# registers a client and builds the authorization URL; bench lets the
+# operator name the scopes instead, and adds any scope a call was refused
+# for. The SDK reads its chooser from its own module, so it is wrapped there
+# once, and consults this only inside a sign-in this gateway started.
+_FORCED: contextvars.ContextVar = contextvars.ContextVar("bench_scope", default=None)
+_sdk_scopes = _oauth2.get_client_metadata_scopes
+
+
+def _chosen_scopes(*args, **kwargs):
+    chosen = _sdk_scopes(*args, **kwargs)
+    forced = _FORCED.get()
+    if forced is None:
+        return chosen
+    base, needs = forced
+    return _union(base or chosen, needs)
+
+
+_oauth2.get_client_metadata_scopes = _chosen_scopes
 
 
 class OAuth:
@@ -136,103 +266,181 @@ class OAuth:
         self.pending: dict[str, dict] = {}
         self.flows: dict[str, dict] = {}       # service -> latest flow outcome
         self._tg = None
+        self._renewing: dict[str, anyio.Lock] = {}
 
     # ── providers ────────────────────────────────────────────────────
     def provider(self, name: str, svc: dict) -> OAuthClientProvider:
-        """For agent calls and tool listings: refreshes, never prompts."""
+        """For agent calls and tool listings: never prompts, never
+        registers a client. A token that is refused is said as sign-in
+        needed (or the scope a call needs); the gateway refreshes once and
+        retries before saying so to a run."""
+        store = self.gateway.store
+
         async def no_redirect(_url):
+            held = (store.get(name) if store else None) or {}
+            if held.get("needsScope"):
+                raise upstream.SignInNeeded(
+                    f"{name}: a call needs the scope {held['needsScope']} — sign in again")
             raise upstream.SignInNeeded(f"{name}: sign-in needed")
 
         async def no_callback():
             raise upstream.SignInNeeded(f"{name}: sign-in needed")
 
-        held = (self.gateway.store.get(name) if self.gateway.store else None) or {}
+        held = (store.get(name) if store else None) or {}
         redirect = (held.get("client") or {}).get("redirect_uris", [None])[0] \
             or f"{self.public_base or 'http://127.0.0.1'}{CALLBACK_PATH}"
         return FreshProvider(svc["url"], _metadata(svc, redirect),
-                             Storage(self.gateway, name), no_redirect, no_callback)
+                             Storage(self.gateway, name, readonly_client=True),
+                             no_redirect, no_callback)
 
     # ── discovery ────────────────────────────────────────────────────
+    async def _metadata_at(self, http, candidates, model):
+        for candidate in candidates:
+            try:
+                got = await http.get(candidate)
+            except httpx2.HTTPError:
+                continue
+            if got.status_code == 200:
+                with contextlib.suppress(ValueError):
+                    return model.model_validate_json(got.content)
+        return None
+
     async def discover(self, url: str) -> dict:
+        """What a URL wants. Redirects are followed (at most 3, never from
+        https to http) and the final URL reported; a server that refuses a
+        POST is asked as a legacy SSE endpoint; a server with no
+        protected-resource metadata is asked for the 2025-03-26 spec's
+        authorization-server metadata at its own origin. Discovery is a
+        proposal: the operator can change every answer."""
         probe = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
                  "params": {"protocolVersion": "2025-06-18", "capabilities": {},
                             "clientInfo": {"name": "bench-discover", "version": "1"}}}
-        async with httpx2.AsyncClient(timeout=15, follow_redirects=False) as http:
+        out: dict = {"transport": "http"}
+        async with httpx2.AsyncClient(timeout=15, follow_redirects=True,
+                                      max_redirects=3) as http:
             try:
                 answer = await http.post(url, json=probe, headers={
                     "Accept": "application/json, text/event-stream"})
+                if answer.status_code == 405:
+                    # a legacy SSE endpoint takes a GET that streams
+                    async with http.stream("GET", url, headers={
+                            "Accept": "text/event-stream"}) as streamed:
+                        if streamed.status_code < 400 and "text/event-stream" in \
+                                streamed.headers.get("content-type", ""):
+                            out["transport"] = "sse"
+                        answer = streamed
+            except httpx2.TooManyRedirects:
+                return {"ok": False, "code": "redirects",
+                        "why": "the service redirected more than 3 times"}
             except httpx2.HTTPError as exc:
                 return {"ok": False, "code": "unreachable",
                         "why": f"{type(exc).__name__}: {exc}"}
+            final = str(answer.url)
+            if urlparse(url).scheme == "https" and urlparse(final).scheme != "https":
+                return {"ok": False, "code": "redirect-downgrade",
+                        "why": f"the service redirected from https to {final}"}
+            if final != url:
+                out["url"] = final
+                url = final
             if answer.status_code < 400:
-                return {"ok": True, "auth": "none",
-                        "why": "the service answered without a credential"}
+                return {**out, "ok": True, "auth": "none",
+                        "why": "the service answered without a credential: no "
+                               "authentication is needed to connect (some tools may "
+                               "still ask for one — choose it below if so)"}
             if answer.status_code not in (401, 403):
-                return {"ok": False, "code": "unexpected-status",
-                        "why": f"the service answered HTTP {answer.status_code}"}
+                return {**out, "ok": True, "auth": "unknown",
+                        "why": f"the service answered HTTP {answer.status_code}, not "
+                               f"the way an MCP service usually does — choose its "
+                               f"transport and authentication yourself"}
             resource_url = authutils.extract_resource_metadata_from_www_auth(answer)
-            scope = authutils.extract_scope_from_www_auth(answer)
-            prm = None
-            for candidate in authutils.build_protected_resource_metadata_discovery_urls(
-                    resource_url, url):
-                got = await http.get(candidate)
-                if got.status_code == 200:
-                    with contextlib.suppress(ValueError):
-                        prm = ProtectedResourceMetadata.model_validate_json(got.content)
-                        break
-            if prm is None or not prm.authorization_servers:
-                return {"ok": True, "auth": "header",
-                        "why": "the service wants a credential and publishes no "
-                               "OAuth metadata: it most likely takes an API key"}
-            server = str(prm.authorization_servers[0])
-            meta = None
-            for candidate in authutils.build_oauth_authorization_server_metadata_discovery_urls(
-                    server, url):
-                got = await http.get(candidate)
-                if got.status_code == 200:
-                    with contextlib.suppress(ValueError):
-                        meta = OAuthMetadata.model_validate_json(got.content)
-                        break
+            challenged = authutils.extract_scope_from_www_auth(answer)
+            prm = await self._metadata_at(
+                http, authutils.build_protected_resource_metadata_discovery_urls(
+                    resource_url, url), ProtectedResourceMetadata)
+            server = str(prm.authorization_servers[0]) \
+                if prm and prm.authorization_servers else None
+            meta = await self._metadata_at(
+                http, authutils.build_oauth_authorization_server_metadata_discovery_urls(
+                    server, url), OAuthMetadata)
             if meta is None:
-                return {"ok": False, "code": "no-authorization-server-metadata",
-                        "why": f"{server} publishes no authorization-server metadata"}
+                if server:
+                    return {**out, "ok": True, "auth": "unknown",
+                            "code": "no-authorization-server-metadata",
+                            "why": f"{server} publishes no authorization-server "
+                                   f"metadata — choose the authentication yourself"}
+                return {**out, "ok": True, "auth": "header",
+                        "why": "the service wants a credential and publishes no OAuth "
+                               "metadata: it most likely takes an API key (choose OAuth "
+                               "below if you know it signs in)"}
             if meta.registration_endpoint:
                 registration = "dynamic"
-            elif meta.client_id_metadata_document_supported:
-                registration = "metadata-document"
             else:
                 registration = "pre-registered"
-            scopes = (scope.split() if scope else None) or prm.scopes_supported \
-                or meta.scopes_supported or []
-            return {"ok": True, "auth": "oauth", "issuer": str(meta.issuer),
-                    "authorizationServer": server, "resource": str(prm.resource),
-                    "scopes": list(scopes)[:32], "registration": registration,
+            scopes = _words(challenged) or list(prm.scopes_supported or []) if prm \
+                else _words(challenged)
+            methods = list(meta.token_endpoint_auth_methods_supported or [])
+            return {**out, "ok": True, "auth": "oauth", "issuer": str(meta.issuer),
+                    "authorizationServer": server or str(meta.issuer),
+                    "resource": str(prm.resource) if prm else None,
+                    "legacy": prm is None,
+                    "scopes": scopes[:32],
+                    "scopesSupported": list(meta.scopes_supported or [])[:64],
+                    "registration": registration,
+                    "metadataDocument": bool(meta.client_id_metadata_document_supported),
+                    "authMethods": [m for m in methods if m in AUTH_METHODS] or None,
                     "tokenEndpoint": str(meta.token_endpoint),
                     "pkce": "S256" in (meta.code_challenge_methods_supported or ["S256"]),
                     "why": f"this service uses OAuth 2.1 via {meta.issuer}"}
 
     # ── interactive sign-in ─────────────────────────────────────────
-    async def begin(self, name: str, svc: dict, redirect: str,
-                    client: dict | None = None) -> dict:
+    def _client_for(self, name: str, svc: dict, redirect: str) -> tuple[dict | None, str | None]:
+        """The client a sign-in uses: the operator's pre-registered one
+        (from the registry, its secret from the store), or None for the
+        SDK to register — and why it cannot, if it cannot."""
+        auth = svc.get("auth") or {}
+        if auth.get("registration") != "pre-registered":
+            held = self.gateway.store.get(name) or {}
+            old = held.get("client") or {}
+            wanted = _union(" ".join(auth.get("scopes") or []) or None, held.get("needsScope"))
+            # a dynamically registered client is reused only for the same
+            # redirect, and only when it was registered for the scopes asked
+            # for now; otherwise the flow registers a new one
+            reuse = old.get("redirect_uris") == [redirect] and \
+                (not old.get("scope") or _covers(old["scope"], wanted))
+            return (old if reuse else None), None
+        client_id = str(auth.get("clientId") or "")
+        method = str(auth.get("clientAuth") or "none")
+        if not client_id:
+            return None, "this service needs a client registered at the provider: enter its client id"
+        if method not in AUTH_METHODS:
+            return None, f"the token endpoint method {method} is not supported"
+        secret = (self.gateway.store.get(name) or {}).get("clientSecret")
+        if method != "none" and not secret:
+            return None, "the client secret is not stored: enter it and save"
+        client = {"client_id": client_id, "redirect_uris": [redirect],
+                  "token_endpoint_auth_method": method,
+                  "grant_types": ["authorization_code", "refresh_token"],
+                  "response_types": ["code"]}
+        if method != "none":
+            client["client_secret"] = secret
+        return client, None
+
+    async def begin(self, name: str, svc: dict, redirect: str) -> dict:
         if self._tg is None:
             return {"ok": False, "code": "not-ready", "why": "the gateway is starting"}
         store = self.gateway.store
         if store is None:
             return {"ok": False, "code": "store-unavailable",
                     "why": self.gateway.store_problem}
+        client, problem = self._client_for(name, svc, redirect)
+        if problem:
+            return {"ok": False, "code": "client-needed", "why": problem}
+        # a sign-in already waiting for this service is superseded
+        for state, entry in list(self.pending.items()):
+            if entry["service"] == name:
+                entry["error"] = "superseded by a newer sign-in"
+                entry["event"].set()
         held = store.get(name) or {}
-        old = held.get("client") or {}
-        if client:                      # a client the operator pre-registered
-            held["client"] = {"client_id": client["clientId"],
-                              "redirect_uris": [redirect],
-                              **({"client_secret": client["clientSecret"],
-                                  "token_endpoint_auth_method": "client_secret_post"}
-                                 if client.get("clientSecret") else
-                                 {"token_endpoint_auth_method": "none"})}
-        elif old.get("redirect_uris") != [redirect]:
-            held.pop("client", None)    # registered for another redirect
-        held.pop("tokens", None)
-        store.set(name, held)
 
         ready, box = anyio.Event(), {}
         done = anyio.Event()
@@ -241,27 +449,34 @@ class OAuth:
             state = (parse_qs(urlparse(url).query).get("state") or [""])[0]
             box.update(url=url, state=state)
             self.pending[state] = {"service": name, "code": None, "iss": None,
-                                   "event": anyio.Event(), "started": time.time()}
+                                   "error": None, "event": anyio.Event(),
+                                   "started": time.time()}
             ready.set()
 
         async def on_callback() -> AuthorizationCodeResult:
             entry = self.pending[box["state"]]
             with anyio.fail_after(SIGN_IN_WAIT):
                 await entry["event"].wait()
+            if entry.get("error"):
+                raise upstream.SignInNeeded(f"{name}: the sign-in was not completed "
+                                            f"({entry['error']})")
             return AuthorizationCodeResult(code=entry["code"], state=box["state"],
                                            iss=entry.get("iss"))
 
-        provider = OAuthClientProvider(svc["url"], _metadata(svc, redirect),
-                                       Storage(self.gateway, name), on_redirect, on_callback)
+        named = " ".join((svc.get("auth") or {}).get("scopes") or []) or None
+        storage = Storage(self.gateway, name, staged=True, client=client)
+        provider = OAuthClientProvider(svc["url"], _metadata(svc, redirect), storage,
+                                       on_redirect, on_callback)
 
         async def flow():
             outcome = {"service": name, "at": time.time()}
+            _FORCED.set((named, held.get("needsScope")))
             try:
                 async with upstream.session(name, svc, store, auth=provider) as c:
                     await upstream.list_all_tools(c)
                 outcome.update(ok=True)
             except BaseException as exc:  # noqa: BLE001 — every ending is said
-                outcome.update(ok=False, why=upstream.describe(exc))
+                outcome.update(ok=False, why=scrub(upstream.describe(exc)))
                 if isinstance(exc, anyio.get_cancelled_exc_class()):
                     raise
             finally:
@@ -280,15 +495,24 @@ class OAuth:
                 return {"ok": True, "signedIn": True}
             return {"ok": False, "code": "sign-in-failed",
                     "why": outcome.get("why", "the authorization flow did not start")}
-        return {"ok": True, "authorizationUrl": box["url"], "state": box["state"]}
+        return {"ok": True, "authorizationUrl": box["url"], "state": box["state"],
+                "redirectUri": redirect}
 
-    async def complete(self, state: str, code: str, iss: str | None) -> dict:
+    async def complete(self, state: str, code: str, iss: str | None,
+                       error: str | None = None) -> dict:
         entry = self.pending.get(state)
         if entry is None:
             return {"ok": False, "code": "unknown-state",
                     "why": "no sign-in is waiting for this answer — it finished, "
                            "expired or was never started here"}
         name = entry["service"]
+        if error:
+            # the provider's answer (access_denied, …): the waiting flow
+            # ends now, and the tokens held before stay as they were
+            entry["error"] = error
+            entry["event"].set()
+            return {"ok": False, "code": "declined", "service": name,
+                    "why": f"the provider answered {error}; nothing changed"}
         entry.update(code=code, iss=iss)
         entry["event"].set()
         for _ in range(300):            # up to 30 s for the exchange
@@ -304,22 +528,39 @@ class OAuth:
 
     # ── renewal ─────────────────────────────────────────────────────
     def status(self, name: str) -> dict:
+        """Signed in means a token the service has not refused, within its
+        lifetime when it has one. A renewal that keeps failing is said
+        (`renewing`), and is not yet a reason to stop using a token that is
+        still valid."""
         held = (self.gateway.store.get(name) if self.gateway.store else None) or {}
         tokens = held.get("tokens") or {}
         expires_in = tokens.get("expires_in")
-        expires = (held.get("obtainedAt", 0) + expires_in) if expires_in else None
-        signed_in = bool(tokens.get("access_token")) and not held.get("refreshError") \
-            and (expires is None or expires > time.time())
+        obtained = float(held.get("obtainedAt", 0))
+        expires = (obtained + float(expires_in)) if expires_in else None
+        rejected = held.get("rejected") or {}
+        refused = bool(rejected) and float(rejected.get("at", 0)) >= obtained
+        signed_in = bool(tokens.get("access_token")) and not held.get("refreshFatal") \
+            and not refused and (expires is None or expires > time.time())
         return {"signedIn": signed_in, "expiresAt": expires,
+                "expiryKnown": expires is not None,
                 "canRenew": bool(tokens.get("refresh_token")),
                 "lastRefresh": held.get("lastRefresh"),
-                "refreshError": held.get("refreshError"),
+                "refreshError": scrub(held["refreshError"]) if held.get("refreshError") else None,
+                "renewing": bool(held.get("refreshError")) and not held.get("refreshFatal"),
+                "rejected": rejected.get("reason") if refused else None,
+                "needsScope": held.get("needsScope"),
+                "client": {"registration": (self.gateway.state.services().get(name, {})
+                                            .get("auth") or {}).get("registration"),
+                           "redirectUri": ((held.get("client") or {})
+                                           .get("redirect_uris") or [None])[0]},
                 "pending": any(p["service"] == name for p in self.pending.values()),
                 "lastFlow": self.flows.get(name)}
 
     def due(self, held: dict, now: float) -> bool:
         tokens = held.get("tokens") or {}
         if not tokens.get("refresh_token") or not tokens.get("expires_in"):
+            return False       # no lifetime: renewed when a call is refused
+        if held.get("refreshFatal"):
             return False
         if held.get("refreshError") and now < held.get("retryAt", 0):
             return False
@@ -328,42 +569,82 @@ class OAuth:
         at = obtained + min(lifetime * RENEW_FRACTION, max(lifetime - RENEW_MARGIN, 0))
         return now >= at
 
+    def _token_endpoint(self, svc: dict) -> str | None:
+        auth = svc.get("auth") or {}
+        if auth.get("tokenEndpoint"):
+            return auth["tokenEndpoint"]
+        issuer = auth.get("issuer") or svc.get("url")
+        if not issuer:
+            return None
+        parsed = urlparse(issuer)
+        return f"{parsed.scheme}://{parsed.netloc}/token"     # the legacy default
+
     async def renew(self, name: str, svc: dict) -> bool:
+        lock = self._renewing.setdefault(name, anyio.Lock())
+        async with lock:
+            return await self._renew(name, svc)
+
+    async def _renew(self, name: str, svc: dict) -> bool:
         store = self.gateway.store
         held = store.get(name) or {}
         tokens, client = held.get("tokens") or {}, held.get("client") or {}
-        endpoint = (svc.get("auth") or {}).get("tokenEndpoint")
-        if not endpoint or not client.get("client_id"):
+        endpoint = self._token_endpoint(svc)
+        if not endpoint or not client.get("client_id") or not tokens.get("refresh_token"):
             return False
-        form = {"grant_type": "refresh_token", "refresh_token": tokens["refresh_token"],
-                "client_id": client["client_id"]}
+        form = {"grant_type": "refresh_token", "refresh_token": tokens["refresh_token"]}
         resource = (svc.get("auth") or {}).get("resource")
         if resource:
             form["resource"] = resource
-        if client.get("client_secret"):
-            form["client_secret"] = client["client_secret"]
+        form, headers = token_auth(client, form, held.get("clientSecret") or "")
+        fatal = False
         try:
             async with httpx2.AsyncClient(timeout=20) as http:
-                answer = await http.post(endpoint, data=form)
+                answer = await http.post(endpoint, data=form, headers=headers)
             if answer.status_code != 200:
-                raise RuntimeError(f"HTTP {answer.status_code}: {answer.text[:200]}")
+                code = ""
+                with contextlib.suppress(ValueError, AttributeError):
+                    code = str(answer.json().get("error", ""))
+                # the server refused this grant: only a person's sign-in helps
+                fatal = code in ("invalid_grant", "invalid_client", "unauthorized_client")
+                raise RuntimeError(f"HTTP {answer.status_code}"
+                                   + (f" {code}" if code else ""))
             fresh = OAuthToken.model_validate_json(answer.content)
         except Exception as exc:  # noqa: BLE001
             failures = int(held.get("failures", 0)) + 1
-            held.update(refreshError=f"{type(exc).__name__}: {exc}"[:300],
+            held.update(refreshError=scrub(f"{type(exc).__name__}: {exc}")[:300],
                         failures=failures,
                         retryAt=time.time() + min(60 * 2 ** failures, 3600)
                         + secrets.randbelow(30))
+            if fatal:
+                held["refreshFatal"] = True
             store.set(name, held)
             return False
-        if not fresh.refresh_token:     # a server may keep the old one valid
+        # a server that does not rotate keeps the refresh token, and one that
+        # names no scope keeps the scope it granted (RFC 6749 §6)
+        if not fresh.refresh_token:
             fresh.refresh_token = tokens.get("refresh_token")
+        if fresh.scope is None and tokens.get("scope"):
+            fresh.scope = tokens["scope"]
         held["tokens"] = fresh.model_dump(mode="json", exclude_none=True)
         held.update(obtainedAt=time.time(), lastRefresh=time.time())
-        for key in ("refreshError", "failures", "retryAt"):
+        for key in ("refreshError", "refreshFatal", "failures", "retryAt", "rejected"):
             held.pop(key, None)
         store.set(name, held)
         return True
+
+    async def refresh_on_reject(self, name: str, svc: dict) -> bool:
+        """A call or a listing was refused for its token: refresh once, now,
+        if the token was refused (not a scope it lacks) and can be renewed.
+        True when the caller may try once more on a fresh session."""
+        store = self.gateway.store
+        if store is None or (svc.get("auth") or {}).get("kind") != "oauth":
+            return False
+        held = store.get(name) or {}
+        if (held.get("rejected") or {}).get("reason") != "rejected":
+            return False
+        if held.get("refreshFatal") or not (held.get("tokens") or {}).get("refresh_token"):
+            return False
+        return await self.renew(name, svc)
 
     async def renew_pass(self) -> None:
         store = self.gateway.store
@@ -426,26 +707,31 @@ class OAuth:
                 return JSONResponse({"ok": False, "code": "bad-redirect",
                                      "why": f"the redirect must end {CALLBACK_PATH}"},
                                     status_code=400)
-            client = body.get("client")
-            if client is not None and not (isinstance(client, dict)
-                                           and isinstance(client.get("clientId"), str)):
-                return JSONResponse({"ok": False, "code": "bad-client"}, status_code=400)
-            return JSONResponse(await self.begin(name, svc, redirect, client))
+            return JSONResponse(await self.begin(name, svc, redirect))
 
         async def complete(request):
             body = await read(request) or {}
             state, code = str(body.get("state", "")), str(body.get("code", ""))
-            if not state or not code or len(code) > 4096:
+            error = str(body.get("error", ""))[:200] or None
+            if not state or len(code) > 4096 or (not code and not error):
                 return JSONResponse({"ok": False, "code": "bad-request"}, status_code=400)
             iss = body.get("iss") if isinstance(body.get("iss"), str) else None
-            return JSONResponse(await self.complete(state, code, iss))
+            return JSONResponse(await self.complete(state, code, iss, error))
 
         async def forget(request):
             body = await read(request) or {}
             name = str(body.get("service", ""))
             if not NAME_RE.match(name) or self.gateway.store is None:
                 return JSONResponse({"ok": False}, status_code=400)
-            self.gateway.store.delete(name)
+            # sign-out drops what signing in produced; a secret the operator
+            # entered (a pre-registered client's, an API key) stays until the
+            # service is removed
+            held = self.gateway.store.get(name) or {}
+            kept = {k: held[k] for k in ("clientSecret", "apiKey", "env") if k in held}
+            if kept:
+                self.gateway.store.set(name, kept)
+            else:
+                self.gateway.store.delete(name)
             self.flows.pop(name, None)
             return JSONResponse({"ok": True})
 

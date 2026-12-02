@@ -9,12 +9,30 @@ kinds:
             SDK's): dynamic client registration, PKCE, refresh tokens. It
             approves every authorization at once — the "browser" step is
             reading the redirect's Location header.
+    confidential
+            like oauth, but its authorization server offers no dynamic
+            registration: one client is registered in advance
+            (`bench-fixture` / `fixture-secret`, client_secret_basic,
+            redirect http://127.0.0.1:26071/settings/mcp/callback)
+    legacy  like oauth, built to the 2025-03-26 spec: no protected-resource
+            metadata, the authorization server at the service's own origin
+    sse     the open notes over the legacy SSE transport (/sse): a POST
+            there is refused, a GET streams
     drift   like open, but `get_note`'s description changes after
             /flip is requested — a definition the operator never approved
     stdio   the same notes, spoken over stdin/stdout (no port), with two
             more read tools: `env_keys` (the names in its environment) and
             `pid` — so a test can see what it was given and whether calls
             share one process
+
+A token lifetime of 0 issues tokens with no `expires_in`. Every HTTP kind
+also answers:
+    /moved             307 to /mcp (discovery follows it)
+    /revoke-access     drops every access token, keeping refresh tokens, so
+                       the next call is refused with 401 once
+    /require-scope     makes /mcp answer 403 insufficient_scope (scope
+                       "notes extra") to tokens without `extra`
+    /last-scope        the scope the last authorization asked for
 
 The tools: get_note (read-only) and add_note (writes). add_note's
 description carries an injection attempt, which a prompt manifest must
@@ -49,6 +67,7 @@ class Provider:
     def __init__(self):
         self.clients, self.codes, self.refresh, self.access = {}, {}, {}, {}
         self.refreshes = 0
+        self.last_scope = ""
 
     async def get_client(self, client_id):
         return self.clients.get(client_id)
@@ -57,6 +76,7 @@ class Provider:
         self.clients[info.client_id] = info
 
     async def authorize(self, client, params):
+        self.last_scope = " ".join(params.scopes or [])
         code = secrets.token_urlsafe(16)
         self.codes[code] = AuthorizationCode(
             code=code, scopes=params.scopes or ["notes"], expires_at=time.time() + 300,
@@ -74,11 +94,12 @@ class Provider:
         access, refresh = secrets.token_urlsafe(24), secrets.token_urlsafe(24)
         self.access[access] = AccessToken(token=access, client_id=client_id,
                                           scopes=scopes, resource=resource,
-                                          expires_at=int(time.time()) + LIFETIME)
+                                          expires_at=(int(time.time()) + LIFETIME)
+                                          if LIFETIME else None)
         self.refresh[refresh] = RefreshToken(token=refresh, client_id=client_id,
                                              scopes=scopes, resource=resource)
         return OAuthToken(access_token=access, token_type="Bearer",
-                          expires_in=LIFETIME, refresh_token=refresh,
+                          expires_in=LIFETIME or None, refresh_token=refresh,
                           scope=" ".join(scopes))
 
     async def exchange_authorization_code(self, client, code):
@@ -109,13 +130,23 @@ class Provider:
 
 kwargs = {}
 provider = None
-if KIND == "oauth":
+if KIND in ("oauth", "confidential", "legacy"):
     provider = Provider()
+    if KIND == "confidential":
+        from mcp.shared.auth import OAuthClientInformationFull  # noqa: PLC0415
+        provider.clients["bench-fixture"] = OAuthClientInformationFull(
+            client_id="bench-fixture", client_secret="fixture-secret",
+            token_endpoint_auth_method="client_secret_basic",
+            redirect_uris=["http://127.0.0.1:26071/settings/mcp/callback"],
+            grant_types=["authorization_code", "refresh_token"],
+            response_types=["code"], scope="notes extra")
     kwargs = dict(auth_server_provider=provider, auth=AuthSettings(
-        issuer_url=BASE, resource_server_url=f"{BASE}/mcp",
+        issuer_url=BASE,
+        resource_server_url=None if KIND == "legacy" else f"{BASE}/mcp",
         client_registration_options=ClientRegistrationOptions(
-            enabled=True, valid_scopes=["notes"], default_scopes=["notes"]),
-        required_scopes=["notes"], validate_token_resource=True))
+            enabled=KIND != "confidential", valid_scopes=["notes", "extra"],
+            default_scopes=["notes"]),
+        required_scopes=["notes"], validate_token_resource=KIND == "oauth"))
 
 srv = MCPServer("notes", instructions="Notes kept for the gateway tests.", **kwargs)
 
@@ -163,6 +194,27 @@ async def flip(request):
     return PlainTextResponse("flipped")
 
 
+SCOPE = {"required": False}
+
+
+@srv.custom_route("/revoke-access", methods=["POST"])
+async def revoke_access(request):
+    if provider:
+        provider.access.clear()
+    return PlainTextResponse("revoked")
+
+
+@srv.custom_route("/require-scope", methods=["POST"])
+async def require_scope(request):
+    SCOPE["required"] = True
+    return PlainTextResponse("required")
+
+
+@srv.custom_route("/last-scope", methods=["GET"])
+async def last_scope(request):
+    return PlainTextResponse(provider.last_scope if provider else "")
+
+
 @srv.custom_route("/stats", methods=["GET"])
 async def stats(request):
     return PlainTextResponse(str(provider.refreshes if provider else 0))
@@ -176,11 +228,24 @@ async def initializes(request):
     return PlainTextResponse(str(INITIALIZES["n"]))
 
 
-app = srv.streamable_http_app()
+app = srv.sse_app() if KIND == "sse" else srv.streamable_http_app()
 _inner = app
 
 
 async def app(scope, receive, send):  # noqa: F811 — counts MCP sessions opened
+    if scope["type"] == "http" and scope.get("path") == "/moved":
+        await PlainTextResponse("moved", status_code=307, headers={
+            "Location": "/sse" if KIND == "sse" else "/mcp"})(scope, receive, send)
+        return
+    if scope["type"] == "http" and SCOPE["required"] and \
+            scope.get("path", "").startswith("/mcp") and provider:
+        auth = dict(scope.get("headers") or []).get(b"authorization", b"").decode()
+        token = provider.access.get(auth[7:]) if auth.startswith("Bearer ") else None
+        if token is not None and "extra" not in token.scopes:
+            await PlainTextResponse("scope", status_code=403, headers={
+                "WWW-Authenticate": 'Bearer error="insufficient_scope", scope="notes extra"'
+            })(scope, receive, send)
+            return
     if scope["type"] != "http" or scope.get("method") != "POST" \
             or not scope.get("path", "").startswith("/mcp"):
         return await _inner(scope, receive, send)

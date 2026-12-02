@@ -68,14 +68,22 @@ function authWords(svc, gw) {
   if (kind === 'none') return ['None', 'configured'];
   if (kind === 'header') return st.credential ? ['API key — stored', 'configured']
     : ['API key — none stored', 'blocked'];
+  const pre = (svc.auth || {}).registration === 'pre-registered';
+  if (pre && (svc.auth || {}).clientAuth && svc.auth.clientAuth !== 'none' && st.clientSecret === false)
+    return ['OAuth — client secret not stored', 'blocked'];
   if (st.pending) return ['OAuth — signing in', 'configured-untested'];
-  if (st.refreshError) return ['OAuth — sign-in needed', 'failed'];
-  return st.signedIn ? ['OAuth — signed in', 'verified'] : ['OAuth — sign-in needed', 'blocked'];
+  if (st.needsScope) return [`OAuth — a call needs the scope ${st.needsScope}: sign in again`, 'blocked'];
+  if (st.rejected) return ['OAuth — the service refused the token: sign in again', 'failed'];
+  if (st.signedIn && st.renewing) return ['OAuth — signed in; renewal failing', 'configured-untested'];
+  if (st.signedIn) return ['OAuth — signed in', 'verified'];
+  return st.refreshError ? ['OAuth — sign-in needed', 'failed'] : ['OAuth — sign-in needed', 'blocked'];
 }
 
 function expiryWords(svc, gw) {
   const st = ((gw && gw.services) || {})[svc.name] || {};
-  if (!st.expiresAt) return '';
+  if (!st.expiresAt) return st.signedIn && st.expiryKnown === false
+    ? (st.canRenew ? 'no expiry stated · renewed when the service refuses it' : 'no expiry stated')
+    : '';
   const mins = Math.round((st.expiresAt * 1000 - Date.now()) / 60000);
   const when = mins < 0 ? 'expired' : mins < 90 ? `expires in ${mins} min`
     : `expires in ${Math.round(mins / 60)} h`;
@@ -210,12 +218,14 @@ function toolRows(e, m) {
       `${t && t.enabled !== false && !drift ? ' checked' : ''}${!l && !t ? ' disabled' : ''}> ` +
       `<code>${esc(name)}</code></label>` +
       `<select data-mcpeffect="${esc(name)}" aria-label="what ${esc(name)} does">` +
-      ['read', 'write'].map(v => `<option value="${v}"${((t && t.effect) ||
-        (l && l.annotations && l.annotations.readOnlyHint ? 'read' : 'write')) === v ? ' selected' : ''}>` +
+      ['read', 'write'].map(v => `<option value="${v}"${((t && t.effect) || 'write') === v ? ' selected' : ''}>` +
         `${v === 'read' ? 'Reads' : 'Writes'}</option>`).join('') + `</select>` +
-      `<span class="shelp">${status} ${desc ? `The service says: “${esc(desc.slice(0, 200))}”` : ''}</span></div>`;
+      `<span class="shelp">${status} ${!t && l && l.annotations && l.annotations.readOnlyHint
+        ? '<span class="sbadge">The service says it only reads — mark it Reads only if you agree</span> ' : ''}` +
+      `${desc ? `The service says: “${esc(desc.slice(0, 200))}”` : ''}</span></div>`;
   }).join('') +
     `<p class="shelp">A read-only role (Reviewer, Planning, Brain) is given only tools marked Reads. ` +
+    `A new tool starts as Writes: a service's own claim that a tool only reads is shown, not trusted. ` +
     `The service's own descriptions are shown to agents as data, never as instructions.</p>`;
 }
 
@@ -237,6 +247,7 @@ function serviceDetail(svc, m) {
       `${r.readOnly ? ' <span class="shelp">(reads only)</span>' : ''}</label>`).join(' ') +
     `</fieldset></div>` +
     (svc.transport === 'stdio' ? stdioDetail(svc, st) : '') +
+    (kind === 'oauth' ? oauthDetail(svc, st, m) : '') +
     `<h3>Tools</h3>${toolRows(e, m)}` +
     `<div class="acts">` +
     `<button class="sb" data-mcpact="inspect" data-mcpname="${esc(svc.name)}">Inspect tools</button>` +
@@ -249,6 +260,42 @@ function serviceDetail(svc, m) {
     `<button class="sb danger${removeArmed ? ' armed' : ''}" data-mcpact="remove" data-mcpname="${esc(svc.name)}">` +
     `${removeArmed ? 'Confirm: remove and forget its credential' : 'Remove'}</button></div>` +
     `<p class="shelp">Saving changes the next launch; a run already under way keeps what it was given.</p>` +
+    `</div>`;
+}
+
+/* The redirect URI a provider must hold for this board, with a copy
+   button: it is what a client registered in advance is registered with. */
+function redirectLine(m) {
+  return `<div class="frow"><span class="sname">Redirect URI</span>` +
+    `<span class="sval"><code class="mono" id="mcp-redirect">${esc(m.redirectUri || '')}</code> ` +
+    `<button class="sb link" data-mcpact="copy-redirect">Copy</button>` +
+    (m.redirectProblem ? `<span class="bad">${esc(m.redirectProblem)}</span>` : '') +
+    `<span class="shelp">Sign-in returns here, so finish it in a browser that reaches this address ` +
+    `(set BOARD_MCP_REDIRECT_BASE to use a proxy or tailnet name).</span></span></div>`;
+}
+
+/* An OAuth service, opened: how its client is registered, the scopes it
+   asks for, and — for a client registered in advance — its secret, kept
+   in the token store and never shown back. */
+function oauthDetail(svc, st, m) {
+  const a = svc.auth || {};
+  const pre = a.registration === 'pre-registered';
+  const needsSecret = pre && a.clientAuth && a.clientAuth !== 'none';
+  return `<div class="fgrid">` +
+    `<div class="frow"><span class="sname">Client</span><span class="sval">` +
+    (pre ? `Registered at the provider in advance: <code>${esc(a.clientId || '')}</code>, ` +
+      `token endpoint auth <code>${esc(a.clientAuth || 'none')}</code>`
+      : 'Registered automatically (dynamic client registration)') + `</span></div>` +
+    `<div class="frow"><span class="sname">Scopes asked for</span><span class="sval">` +
+    `${(a.scopes || []).length ? `<code>${esc(a.scopes.join(' '))}</code>` : 'what the service advertises'}` +
+    (st.needsScope ? `<span class="shelp">A call was refused for the scope <code>${esc(st.needsScope)}</code>; ` +
+      `the next sign-in asks for it too.</span>` : '') + `</span></div>` +
+    redirectLine(m) +
+    (needsSecret ? `<div class="frow"><label for="mcp-client-secret">Client secret ` +
+      `<span class="shelp">${st.clientSecret ? 'stored' : 'not stored'}</span></label>` +
+      `<input id="mcp-client-secret" type="password" autocomplete="off" ` +
+      `placeholder="${st.clientSecret ? 'leave empty to keep it' : 'the secret the provider gave'}">` +
+      `<button class="sb" data-mcpact="client-secret" data-mcpname="${esc(svc.name)}">Store secret</button></div>` : '') +
     `</div>`;
 }
 
@@ -329,32 +376,98 @@ function addPanel(m) {
     body += `<p class="bad" role="alert">${esc(d.why || 'discovery failed')}</p>` +
       `<div class="acts"><button class="sb" data-mcpact="rediscover">Change the URL</button></div>`;
   } else {
-    const words = d.auth === 'oauth'
-      ? `This service uses OAuth 2.1 via <b>${esc(d.issuer)}</b>` +
-        ` (scopes: ${esc((d.scopes || []).join(' ') || 'none named')}; client ` +
-        `${d.registration === 'dynamic' ? 'registered automatically' : d.registration === 'metadata-document'
-          ? 'identified by a metadata document' : 'must be pre-registered'}). ` +
-        `Bench will open its sign-in page.`
-      : d.auth === 'header' ? 'This service wants a credential and publishes no OAuth metadata: it most likely takes an API key.'
-      : 'This service answered without a credential.';
-    body += `<p class="lead" role="status">${words}</p>`;
-    if (d.auth === 'header') {
-      body += `<div class="fgrid"><div class="frow"><label for="mcp-add-header">Header</label>` +
-        `<input id="mcp-add-header" value="${esc(a.header || 'Authorization')}"></div>` +
-        `<div class="frow"><label for="mcp-add-prefix">Prefix</label><select id="mcp-add-prefix">` +
-        ['Bearer', '', 'Token', 'Key', 'ApiKey'].map(p => `<option value="${p}"${(a.prefix ?? 'Bearer') === p ? ' selected' : ''}>` +
-          `${p || '(none)'}</option>`).join('') + `</select></div>` +
-        `<div class="frow"><label for="mcp-add-key">API key</label>` +
-        `<input id="mcp-add-key" type="password" autocomplete="off">` +
-        `<span class="shelp">Sent once to the gateway's token store; it is not written anywhere else.</span></div></div>`;
-    }
+    const why = String(d.why || '');
+    body += `<p class="lead" role="status">${esc(why.charAt(0).toUpperCase() + why.slice(1))}</p>` +
+      (d.url && d.url !== a.url ? `<p class="shelp">The service redirected to <code>${esc(d.url)}</code>; ` +
+        `that address is the one saved.</p>` : '') +
+      connectionFields(a, d, m);
     body += `<div class="acts"><button class="sb primary" data-mcpact="add-save">` +
-      `${d.auth === 'oauth' ? 'Save and sign in' : 'Save and list its tools'}</button>` +
+      `${authChoice(a, d) === 'oauth' ? 'Save and sign in' : 'Save and list its tools'}</button>` +
       `<button class="sb link" data-mcpact="cancel-add">Cancel</button></div>` +
       `<p class="shelp">The service is saved disabled and visible to no role. After signing in you ` +
       `review its tools and choose who may use it.</p>`;
   }
   return spanel('Add an MCP service', '', `<div class="s-edit">${body}</div>`, 'mcpadd');
+}
+
+/* What discovery proposed, every answer of which the operator may change:
+   transport, authentication, the scopes asked for, and how the client is
+   registered. */
+function authChoice(a, d) {
+  return a.authKind || (d.auth === 'unknown' ? 'none' : d.auth);
+}
+
+function connectionFields(a, d, m) {
+  const auth = authChoice(a, d);
+  const transport = a.transportChoice || d.transport || 'http';
+  const reg = a.registration || (d.registration === 'dynamic' ? 'dynamic' : 'pre-registered');
+  const radio = (v, label) => `<label class="cb"><input type="radio" name="mcp-add-auth" ` +
+    `data-mcpauth="${v}"${auth === v ? ' checked' : ''}> ${label}</label>`;
+  let out = `<div class="fgrid">` +
+    `<div class="frow"><label for="mcp-add-transport">Transport</label>` +
+    `<select id="mcp-add-transport">` +
+    [['http', 'Streamable HTTP'], ['sse', 'Server-sent events (legacy)']].map(([v, l]) =>
+      `<option value="${v}"${transport === v ? ' selected' : ''}>${l}</option>`).join('') +
+    `</select></div>` +
+    `<fieldset class="frow"><legend>Authentication</legend>` +
+    radio('none', 'None') + ' ' + radio('oauth', 'OAuth sign-in') + ' ' + radio('header', 'API key') +
+    `<span class="shelp">Discovery's answer is preselected; change it if you know better.</span></fieldset></div>`;
+  if (auth === 'header') {
+    out += `<div class="fgrid"><div class="frow"><label for="mcp-add-header">Header</label>` +
+      `<input id="mcp-add-header" value="${esc(a.header || 'Authorization')}"></div>` +
+      `<div class="frow"><label for="mcp-add-prefix">Prefix</label><select id="mcp-add-prefix">` +
+      ['Bearer', '', 'Token', 'Key', 'ApiKey'].map(p => `<option value="${p}"${(a.prefix ?? 'Bearer') === p ? ' selected' : ''}>` +
+        `${p || '(none)'}</option>`).join('') + `</select></div>` +
+      `<div class="frow"><label for="mcp-add-key">API key</label>` +
+      `<input id="mcp-add-key" type="password" autocomplete="off">` +
+      `<span class="shelp">Sent once to the gateway's token store; it is not written anywhere else. ` +
+      `A key passed in the URL's query string is not supported.</span></div></div>`;
+  }
+  if (auth === 'oauth') {
+    const scopes = a.scopes ?? (d.scopes || []).join(' ');
+    out += `<div class="fgrid">` +
+      `<div class="frow"><label for="mcp-add-scopes">Scopes to ask for — space-separated</label>` +
+      `<input id="mcp-add-scopes" value="${esc(scopes)}" spellcheck="false">` +
+      `<span class="shelp">Empty asks for what the service advertises. ` +
+      ((d.scopesSupported || []).length ? `The authorization server lists: <code>${esc(d.scopesSupported.join(' '))}</code>.` : '') +
+      `</span></div>` +
+      `<div class="frow"><label for="mcp-add-registration">Client registration</label>` +
+      `<select id="mcp-add-registration">` +
+      `<option value="dynamic"${reg === 'dynamic' ? ' selected' : ''}>Automatic (dynamic client registration)</option>` +
+      `<option value="pre-registered"${reg === 'pre-registered' ? ' selected' : ''}>Registered at the provider in advance</option>` +
+      `</select><span class="shelp">${d.auth === 'oauth' && d.registration !== 'dynamic'
+        ? 'This provider offers no automatic registration: register an OAuth app there first. ' : ''}` +
+      `${d.metadataDocument ? 'It accepts a client-ID metadata document, which a board on loopback cannot publish. ' : ''}` +
+      `</span></div>`;
+    if (reg === 'pre-registered') {
+      const method = a.clientAuth || ((d.authMethods || []).includes('client_secret_basic') ? 'client_secret_basic'
+        : (d.authMethods || [])[0] || 'client_secret_basic');
+      out += `<div class="frow"><label for="mcp-add-client-id">Client id</label>` +
+        `<input id="mcp-add-client-id" value="${esc(a.clientId || '')}" spellcheck="false" autocomplete="off"></div>` +
+        `<div class="frow"><label for="mcp-add-client-auth">How the token endpoint authenticates the client</label>` +
+        `<select id="mcp-add-client-auth">` +
+        [['client_secret_basic', 'Client secret, HTTP Basic'], ['client_secret_post', 'Client secret, in the form'],
+         ['none', 'None (a public client, PKCE only)']].map(([v, l]) =>
+          `<option value="${v}"${method === v ? ' selected' : ''}>${l}</option>`).join('') +
+        `</select><span class="shelp">Signing with a private key (private_key_jwt) is not supported.</span></div>` +
+        `<div class="frow"><label for="mcp-add-client-secret">Client secret</label>` +
+        `<input id="mcp-add-client-secret" type="password" autocomplete="off">` +
+        `<span class="shelp">Sent once to the gateway's token store; the registry keeps only the client id.</span></div>` +
+        redirectLine(m);
+    }
+    out += `</div>`;
+  }
+  return out;
+}
+
+/* When the browser blocked the sign-in tab, the authorization page is a
+   link a person opens. */
+function signInLinkPanel() {
+  const l = S.mcpSignInLink;
+  if (!l) return '';
+  return `<div class="panel" role="status"><p class="lead">Your browser did not open the sign-in ` +
+    `page for <b>${esc(l.name)}</b>. <a href="${esc(l.url)}" target="_blank" rel="noopener noreferrer">` +
+    `Open the sign-in page</a>, then come back here.</p></div>`;
 }
 
 function callbackPanel() {
@@ -374,7 +487,7 @@ function settingsMcp() {
     ? m.services.map(svc => serviceRow(svc, m)).join('')
     : `<p>No MCP services yet. Agents are given none, and the operator's own MCP ` +
       `configuration never reaches them.</p>`;
-  return callbackPanel() + gatewayPanel(m) + addPanel(m) +
+  return callbackPanel() + signInLinkPanel() + gatewayPanel(m) + addPanel(m) +
     spanel('Services', `<button class="sb primary" data-mcpact="add" aria-label="add an MCP service">` +
       `+ Add service</button>`, problems + list +
       sref('How roles map to agents', `<ul>` + m.roles.map(r =>
@@ -392,18 +505,38 @@ function arm(key) {
   return false;
 }
 
-async function signIn(name) {
+/* A tab for the sign-in page, opened while the click is still the
+   browser's user gesture — `begin` can take seconds, and a tab opened after
+   it is a blocked popup. It is pointed at the authorization page once
+   `begin` answers, or closed. */
+function signInTab() {
+  let tab = null;
+  try { tab = window.open('', '_blank'); } catch (e) { tab = null; }
+  if (tab) {
+    try { tab.opener = null; tab.document.title = 'Signing in…'; } catch (e) { /* cross-origin later */ }
+  }
+  return tab;
+}
+
+async function signIn(name, tab) {
+  S.mcpSignInLink = null;
   const r = await call('oauth/begin', { name });
   const begun = r.data.begin || {};
   if (!r.ok || !begun.ok) {
+    if (tab) tab.close();
     toast(begun.why || r.data.error || 'sign-in could not start', true);
     return;
   }
-  if (begun.signedIn) { toast(`${name}: already signed in`); fetchMcp(); return; }
-  // the authorization page opens in a new tab; it returns to
+  if (begun.signedIn) { if (tab) tab.close(); toast(`${name}: already signed in`); fetchMcp(); return; }
+  // the authorization page opens in the new tab; it returns to
   // /settings/mcp/callback, whose page finishes the sign-in
-  window.open(begun.authorizationUrl, '_blank', 'noopener');
-  toast(`${name}: finish signing in on the page that opened`);
+  if (tab && !tab.closed) {
+    tab.location.href = begun.authorizationUrl;
+    toast(`${name}: finish signing in on the page that opened`);
+  } else {
+    S.mcpSignInLink = { name, url: begun.authorizationUrl };
+    rerender();
+  }
 }
 
 async function completeCallback() {
@@ -411,7 +544,11 @@ async function completeCallback() {
   S.mcpCallbackBusy = true;
   S.mcpCallback = null;
   if (c.error) {
-    S.mcpCallbackResult = { ok: false, text: `Sign-in was not completed: ${c.description || c.error}` };
+    // the provider's answer ends the waiting sign-in; the tokens held
+    // before (if any) are kept
+    if (c.state) await call('oauth/complete', { state: c.state, error: String(c.error).slice(0, 200) });
+    S.mcpCallbackResult = { ok: false, text: `Sign-in was not completed: ${c.description || c.error}. ` +
+      `Nothing changed — a service that was signed in still is.` };
   } else if (!c.code || !c.state) {
     S.mcpCallbackResult = { ok: false, text: 'This sign-in answer carries no code — start the sign-in again.' };
   } else {
@@ -530,20 +667,51 @@ async function act(btn) {
   }
   if (what === 'add-save') {
     const a = S.mcpAdd, d = a.discover;
-    const auth = d.auth === 'oauth'
-      ? { kind: 'oauth', scopes: d.scopes || [], issuer: d.issuer, tokenEndpoint: d.tokenEndpoint,
-          resource: d.resource, registration: d.registration }
-      : d.auth === 'header' ? { kind: 'header', header: $('#mcp-add-header').value.trim() || 'Authorization',
-                                prefix: $('#mcp-add-prefix').value }
+    const kind = authChoice(a, d);
+    // opened now, while the click still counts as the person's gesture
+    const tab = kind === 'oauth' ? signInTab() : null;
+    const reg = kind === 'oauth' ? $('#mcp-add-registration').value : null;
+    const auth = kind === 'oauth'
+      ? { kind: 'oauth', scopes: $('#mcp-add-scopes').value.split(/\s+/).filter(Boolean),
+          registration: reg,
+          ...(d.auth === 'oauth' ? { issuer: d.issuer, tokenEndpoint: d.tokenEndpoint,
+                                     ...(d.resource ? { resource: d.resource } : {}) } : {}),
+          ...(reg === 'pre-registered' ? { clientId: $('#mcp-add-client-id').value.trim(),
+                                           clientAuth: $('#mcp-add-client-auth').value } : {}) }
+      : kind === 'header' ? { kind: 'header', header: $('#mcp-add-header').value.trim() || 'Authorization',
+                              prefix: $('#mcp-add-prefix').value }
       : { kind: 'none' };
-    const apiKey = d.auth === 'header' ? $('#mcp-add-key').value : undefined;
-    const r = await call('save', { expected: S.mcp.revision, name: a.name, url: a.url, transport: 'http',
-                                   auth, enabled: false, roles: [], tools: {}, apiKey });
-    if (!r.ok) { toast(r.data.error || 'not saved', true); return; }
+    const apiKey = kind === 'header' ? $('#mcp-add-key').value : undefined;
+    const clientSecret = reg === 'pre-registered' ? $('#mcp-add-client-secret').value : undefined;
+    const url = d.url || a.url;
+    const r = await call('save', { expected: S.mcp.revision, name: a.name, url,
+                                   transport: $('#mcp-add-transport').value,
+                                   auth, enabled: false, roles: [], tools: {}, apiKey, clientSecret });
+    if (!r.ok) { if (tab) tab.close(); toast(r.data.error || 'not saved', true); return; }
     await fetchMcp();
-    if (auth.kind === 'oauth') { await signIn(a.name); return; }
+    if (kind === 'oauth') { await signIn(a.name, tab); return; }
     S.mcpAdd = null;
     await inspect(a.name);
+    return;
+  }
+  if (what === 'copy-redirect') {
+    const text = (S.mcp && S.mcp.redirectUri) || '';
+    try { await navigator.clipboard.writeText(text); toast('redirect URI copied'); }
+    catch (e) { toast(`copy it by hand: ${text}`, true); }
+    return;
+  }
+  if (what === 'client-secret') {
+    const svc = (S.mcp.services || []).find(s => s.name === name);
+    const value = $('#mcp-client-secret').value;
+    if (!value.trim()) { toast('type the client secret to store', true); return; }
+    readEdit(name);
+    const e = editFor(svc);
+    const r = await call('save', { expected: S.mcp.revision, ...svc, description: e.description,
+                                   usage: e.usage, roles: e.roles, tools: e.tools, clientSecret: value });
+    const ok = r.ok && r.data.saved.credential !== false;
+    toast(ok ? `${name}: client secret stored in the token store`
+      : (r.data.saved || {}).credentialWhy || r.data.error || 'not stored', !ok);
+    await fetchMcp();
     return;
   }
   if (what === 'add-stdio') {
@@ -584,7 +752,7 @@ async function act(btn) {
     await fetchMcp();
     return;
   }
-  if (what === 'signin') { await signIn(name); return; }
+  if (what === 'signin') { await signIn(name, signInTab()); return; }
   if (what === 'signout') {
     const r = await call('signout', { name });
     toast(r.ok ? `${name}: signed out — its tokens were removed` : 'sign-out failed', !r.ok);
@@ -629,6 +797,18 @@ function wireMcp(render) {
   });
   // + Add: the kind of service, and what was typed so far, survive a
   // repaint (secrets are not kept: they are typed again)
+  body.querySelectorAll('[data-mcpauth]').forEach(radio =>
+    radio.addEventListener('change', () => {
+      if (!S.mcpAdd) return;
+      S.mcpAdd.authKind = radio.dataset.mcpauth;
+      rerender();
+    }));
+  const reg = body.querySelector('#mcp-add-registration');
+  if (reg) reg.addEventListener('change', () => {
+    if (!S.mcpAdd) return;
+    S.mcpAdd.registration = reg.value;
+    rerender();
+  });
   body.querySelectorAll('[data-mcpkind]').forEach(radio =>
     radio.addEventListener('change', () => {
       if (!S.mcpAdd) return;
@@ -644,6 +824,15 @@ function wireMcp(render) {
     if (t.id === 'mcp-add-command') a.command = t.value;
     if (t.id === 'mcp-add-env') a.env = t.value;
     if (t.id === 'mcp-add-ack') a.ack = t.checked;
+    if (t.id === 'mcp-add-scopes') a.scopes = t.value;
+    if (t.id === 'mcp-add-client-id') a.clientId = t.value;
+  });
+  if (add) add.addEventListener('change', ev => {
+    const a = S.mcpAdd, t = ev.target;
+    if (!a || !t || !t.id) return;
+    if (t.id === 'mcp-add-transport') a.transportChoice = t.value;
+    if (t.id === 'mcp-add-client-auth') a.clientAuth = t.value;
+    if (t.id === 'mcp-add-prefix') a.prefix = t.value;
   });
 }
 

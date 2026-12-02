@@ -620,21 +620,57 @@ is granted to any run until the last:
 
 1. **Name and URL**, then **Discover**: the gateway probes the URL and
    reads its protected-resource and authorization-server metadata
-   (RFC 9728, RFC 8414). It says whether the service takes OAuth (and via
-   which issuer, which scopes, how a client registers), an API key, or
-   nothing. Nothing is stored.
+   (RFC 9728, RFC 8414, OIDC discovery). It follows redirects (at most 3,
+   never from https to http) and saves the final URL; asks a service that
+   refuses a POST as a legacy SSE endpoint; and asks a service with no
+   protected-resource metadata for the 2025-03-26 spec's
+   authorization-server metadata at its own origin. It says whether the
+   service takes OAuth (and via which issuer, which scopes, whether a
+   client registers itself or must be registered at the provider first,
+   and which token-endpoint methods it accepts), an API key, or nothing.
+   Nothing is stored. **Discovery is a proposal**: transport (Streamable
+   HTTP or SSE), authentication (none, OAuth or an API key), the scopes
+   asked for and how the client is registered are all choices the page
+   preselects and the operator may change.
 2. **Save**: the service is saved **disabled and visible to no role**. An
-   API key typed here is sent once, to the gateway's token store.
-3. **Sign in** (OAuth): the gateway registers a client (dynamic client
-   registration, or a client-ID metadata document) and starts the
-   authorization-code flow with PKCE; the sign-in page opens in a new tab
-   and returns to `/settings/mcp/callback` on the board's own origin, whose
-   page posts the code back. That GET writes nothing.
+   API key, or a pre-registered client's secret, typed here is sent once,
+   to the gateway's token store; the registry keeps only the client id
+   and its token-endpoint method.
+3. **Sign in** (OAuth): the gateway registers a client by dynamic client
+   registration, or uses one the operator registered at the provider in
+   advance (as GitHub, Google, Slack and Atlassian-style providers
+   require: its client id, its secret, and `client_secret_basic`,
+   `client_secret_post` or `none`), and starts the authorization-code flow
+   with PKCE. The sign-in tab is opened on the click, so a browser does
+   not block it as a popup; one that does gets a link to the sign-in page
+   instead. The page returns to the **redirect URI**
+   (`BOARD_MCP_REDIRECT_BASE` + `/settings/mcp/callback`, by default the
+   board on loopback, `http://127.0.0.1:<BOARD_PORT>`), whose page posts
+   the code — or the provider's refusal — back. That GET writes nothing. The
+   redirect URI is shown with a Copy button, because a client registered in
+   advance must be registered with exactly it. **Signing in again keeps the
+   tokens already held until the new ones arrive**: a sign-in that is
+   declined (`access_denied`) or abandoned changes nothing.
 4. **Tools**: the gateway lists them live. Tick the ones agents may use and
-   say what each does (**Reads** or **Writes**, defaulting to the
-   service's own hint). Ticking approves that tool's exact definition —
-   its description, schema and annotations, by sha256.
+   say what each does (**Reads** or **Writes**). A new tool starts as
+   **Writes**: a service's own claim that a tool only reads
+   (`readOnlyHint`) is shown beside it and not trusted, so a read-only role
+   is given a tool only once a person marks it Reads. Ticking approves that
+   tool's exact definition — its description, schema and annotations, by
+   sha256.
 5. **Description, usage and roles**, then **Save** and **Enable**.
+
+**Scopes.** The scopes asked for are the operator's (prefilled from the
+service's challenge or its protected-resource metadata); empty asks for
+what the service advertises. A call refused with `403 insufficient_scope`
+records the scope it needed: the row says *a call needs the scope … —
+sign in again*, and the next sign-in asks for both.
+
+**Not supported, and said so:** `private_key_jwt` client authentication,
+client-ID metadata documents (a board on loopback cannot publish one), API
+keys in a URL's query string, several accounts for one service (register it
+twice, under two names), and MCP resources, prompts, progress,
+cancellation and elicitation — only tools pass through the gateway.
 
 **A program on this machine (stdio).** **+ Add service** also takes a
 program instead of a URL: one argument per line (the program named on PATH
@@ -731,8 +767,26 @@ under a scrypt-derived key from a passphrase given to the gateway
 keeps tokens out of backups and copies, not away from the same user's
 processes, and Settings says so. Plaintext is never a fallback. The
 gateway renews every token before it expires (80 % of its lifetime, or
-five minutes before, whichever is sooner), with backoff; a refresh that
-fails leaves the service `sign-in needed`.
+five minutes before, whichever is sooner), authenticating the client the
+way it was registered (HTTP Basic, the form, or none), and stores a
+rotated refresh token. When a service refuses a token anyway (401), the
+gateway refreshes once and sends the listing or the call once more — a
+refused call did not run. A token with no stated lifetime is used until
+the service refuses it, then renewed the same way. A refresh the server
+refuses outright (`invalid_grant`, `invalid_client`) leaves the service
+`sign-in needed`; any other failure is retried with backoff and said as
+*signed in; renewal failing* while the token is still within its lifetime.
+
+**Where a sign-in returns, and the gateway's port.** A redirect URI is
+registered with a provider, so it never follows the address a page happens
+to be opened at. `BOARD_MCP_REDIRECT_BASE` unset means the board on
+loopback: finish the sign-in in a browser on this machine. Set it to one
+https origin (a proxy or tailnet name, also listed in
+`BOARD_ALLOWED_ORIGINS`) to finish it elsewhere; a value that is not https
+or loopback, or not allowed, is named in Settings and the loopback default
+is used. If `BOARD_MCP_PORT` is held by something that is not this board's
+gateway — another bench, say — the gateway takes the next free port and
+writes it to `manager/local/.env`.
 
 **The runtime** is installed only by an armed **Install gateway runtime**
 (or `board.py --mcp-install`), from the hash-pinned

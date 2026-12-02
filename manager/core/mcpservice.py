@@ -33,10 +33,12 @@ import re
 import secrets
 import shutil
 import signal
+import socket
 import subprocess
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -52,6 +54,8 @@ GRANT_HOURS = float(config.setting("BOARD_MCP_GRANT_HOURS", "12") or 12)
 TOKEN_STORE = config.setting("BOARD_MCP_TOKEN_STORE", "keyring").strip() or "keyring"
 CALL_TIMEOUT = config.setting("BOARD_MCP_CALL_TIMEOUT", "120").strip() or "120"
 IDLE = config.setting("BOARD_MCP_IDLE", "300").strip() or "300"
+REDIRECT_BASE = config.setting("BOARD_MCP_REDIRECT_BASE", "").strip()
+CALLBACK_PATH = "/settings/mcp/callback"
 STATUS_TTL = 10.0
 _LOCK = threading.RLock()
 _STATUS: dict = {"at": 0.0, "value": None}
@@ -205,6 +209,56 @@ def write_config() -> None:
     _STATUS["at"] = 0.0
 
 
+def _port_free(port: int) -> bool:
+    with socket.socket() as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+    return True
+
+
+def _persist_port(port: int) -> None:
+    """Write BOARD_MCP_PORT into manager/local/.env — every other line kept
+    as it is — so the next start, and `stop.sh`, find the gateway where it
+    now listens. Start.sh does the same for the board's own port."""
+    path = config.LOCAL / ".env"
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raw = ""
+    lines, written = raw.splitlines(keepends=True), False
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped.startswith("#") and stripped.partition("=")[0].strip() == "BOARD_MCP_PORT":
+            lines[index] = f"BOARD_MCP_PORT={port}\n"
+            written = True
+    if not written:
+        if lines and not lines[-1].endswith("\n"):
+            lines[-1] += "\n"
+        lines.append(f"\n# the MCP gateway's port: {PORT} was taken by something else\n"
+                     f"BOARD_MCP_PORT={port}\n")
+    records.write_text(path, "".join(lines))
+
+
+def _choose_port() -> tuple[int | None, str | None]:
+    """BOARD_MCP_PORT, or — when something that is not this board's
+    gateway holds it — the next free port, persisted. Never a port another
+    process is listening on."""
+    global PORT
+    if _port_free(PORT):
+        return PORT, None
+    for candidate in range(PORT + 1, PORT + 50):
+        if _port_free(candidate):
+            old = PORT
+            _persist_port(candidate)
+            PORT = candidate
+            return candidate, (f"port {old} is held by another program; the MCP gateway "
+                               f"now uses {candidate} (written to manager/local/.env)")
+    return None, f"no free port near {PORT} for the MCP gateway"
+
+
 def start() -> dict:
     with _LOCK:
         if runtime_status()["state"] != "current":
@@ -212,6 +266,12 @@ def start() -> dict:
         record = _daemon()
         if _owned(record) and health() is not None:
             return {"ok": True, "adopted": True, "port": record["port"]}
+        port, moved = _choose_port()
+        if port is None:
+            return {"ok": False, "why": moved}
+        if moved:
+            state.record_board_event({"kind": "other", "actor": "board",
+                                      "summary": f"MCP gateway: {moved}"})
         write_config()
         admin_token()
         owner = secrets.token_hex(8)
@@ -222,7 +282,7 @@ def start() -> dict:
         try:
             proc = subprocess.Popen(
                 [str(runtime_python()), "-I", str(gateway_dir() / "gateway.py"),
-                 "--state", str(root()), "--port", str(PORT),
+                 "--state", str(root()), "--port", str(port),
                  "--store", TOKEN_STORE, "--call-timeout", CALL_TIMEOUT,
                  "--idle", IDLE],
                 stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
@@ -230,11 +290,11 @@ def start() -> dict:
         finally:
             log.close()
         records.write_text(root() / "daemon.json", json.dumps(
-            {"pid": proc.pid, "port": PORT, "owner": owner, "started": time.time()}))
+            {"pid": proc.pid, "port": port, "owner": owner, "started": time.time()}))
         for _ in range(100):
             if health() is not None:
                 _BACKOFF.update(next=0.0, failures=0)
-                return {"ok": True, "port": PORT}
+                return {"ok": True, "port": port, **({"moved": moved} if moved else {})}
             if proc.poll() is not None:
                 break
             time.sleep(0.1)
@@ -291,6 +351,43 @@ def status(force: bool = False) -> dict:
              "tokenStore": TOKEN_STORE}
     _STATUS.update(at=time.time(), value=value)
     return value
+
+
+# ── where a sign-in returns ──────────────────────────────────────────
+def redirect_base() -> tuple[str, str | None]:
+    """The origin an OAuth sign-in redirects back to, and why a configured
+    one was not taken. Never the address a page happened to be opened at:
+    a redirect URI is registered with a provider, so it must not move.
+
+    Unset: the board on loopback (`http://127.0.0.1:<port>`, RFC 8252),
+    so the sign-in is finished in a browser on this machine. Set: one
+    origin — https, or http on loopback — that is also an allowed browser
+    origin (BOARD_ALLOWED_ORIGINS), since its callback page posts back."""
+    default = f"http://127.0.0.1:{state.serve_port}"
+    raw = REDIRECT_BASE.rstrip("/")
+    if not raw:
+        return default, None
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        port = parsed.port
+    except ValueError:
+        return default, f"BOARD_MCP_REDIRECT_BASE {raw!r} is not an origin"
+    host = (parsed.hostname or "").lower()
+    scheme = (parsed.scheme or "").lower()
+    if parsed.path or parsed.query or parsed.fragment or parsed.username or not host:
+        return default, f"BOARD_MCP_REDIRECT_BASE {raw!r} is scheme://host[:port] and nothing else"
+    loopback = host in ("127.0.0.1", "localhost", "::1")
+    if scheme != "https" and not (scheme == "http" and loopback):
+        return default, (f"BOARD_MCP_REDIRECT_BASE {raw!r}: a sign-in returns over https, "
+                         f"or plain http on loopback only")
+    if not loopback and (scheme, host, port or 443) not in config.ALLOWED_ORIGINS:
+        return default, (f"BOARD_MCP_REDIRECT_BASE {raw!r} is not in BOARD_ALLOWED_ORIGINS, "
+                         f"so its callback page could not post the answer back")
+    return raw, None
+
+
+def redirect_uri() -> str:
+    return redirect_base()[0] + CALLBACK_PATH
 
 
 # ── the Configuration check's rows ───────────────────────────────────

@@ -2445,9 +2445,14 @@ def get_mcp(req) -> None:
     # service's sign-in state). The gateway is bench's own loopback
     # process; nothing upstream is asked and nothing is written.
     registry = mcppolicy.read()
+    _base, redirect_problem = mcpservice.redirect_base()
     req.reply(200, {"mcp": {**mcppolicy.public(registry),
                             "gateway": mcpservice.status(force=True),
-                            "callbackPath": "/settings/mcp/callback"}})
+                            "callbackPath": mcpservice.CALLBACK_PATH,
+                            # the redirect URI to register at a provider, and
+                            # why a configured base was not taken
+                            "redirectUri": mcpservice.redirect_uri(),
+                            "redirectProblem": redirect_problem}})
 
 
 def get_mcp_calls(req) -> None:
@@ -2466,8 +2471,12 @@ def _mcp_entry(body: dict, current: dict | None) -> dict:
     key, if any, is not part of it: it goes to the gateway's token store."""
     auth = body.get("auth") if isinstance(body.get("auth"), dict) else {"kind": "none"}
     keep = {k: auth[k] for k in ("kind", "scopes", "issuer", "tokenEndpoint",
-                                 "resource", "registration", "header", "prefix")
+                                 "resource", "registration", "clientId", "clientAuth",
+                                 "header", "prefix")
             if k in auth}
+    if keep.get("kind") != "oauth" or keep.get("registration") != "pre-registered":
+        keep.pop("clientId", None)
+        keep.pop("clientAuth", None)
     entry = {"name": str(body.get("name", "")), "url": str(body.get("url", "")),
              "transport": str(body.get("transport") or "http"), "auth": keep,
              "description": mcppolicy.clean(body.get("description", ""), 200),
@@ -2497,13 +2506,6 @@ def _mcp_entry(body: dict, current: dict | None) -> dict:
                 "sha256": str(item.get("sha256", "")),
                 "description": mcppolicy.clean(item.get("description", ""), 200)}
     return entry
-
-
-def _mcp_origin(req) -> str:
-    origin = req.headers.get("Origin") or ""
-    if re.match(r"^https?://[A-Za-z0-9.\[\]:-]+$", origin):
-        return origin
-    return f"http://127.0.0.1:{state.serve_port}"
 
 
 def post_mcp(req) -> None:
@@ -2563,6 +2565,17 @@ def post_mcp(req) -> None:
                         result["credentialWhy"] = stored.get("error")
                 else:
                     return
+            client_secret = body.get("clientSecret")
+            if isinstance(client_secret, str) and client_secret.strip() and \
+                    entry["auth"].get("registration") == "pre-registered" and \
+                    entry["auth"].get("clientAuth", "none") != "none":
+                if not gateway_ready():
+                    return
+                code, stored = mcpservice.control("POST", f"secret/{name}",
+                                                  {"clientSecret": client_secret.strip()})
+                result["credential"] = code == 200
+                if code != 200:
+                    result["credentialWhy"] = stored.get("error")
             secrets = body.get("secrets")
             if isinstance(secrets, dict) and secrets and entry["transport"] == "stdio":
                 wanted = set(mcppolicy.secrets_of(entry))
@@ -2597,7 +2610,7 @@ def post_mcp(req) -> None:
                 return
             if gateway_ready():
                 mcpservice.write_config()
-                redirect = _mcp_origin(req) + "/settings/mcp/callback"
+                redirect = mcpservice.redirect_uri()
                 code, found = mcpservice.control("POST", "oauth/begin",
                                                  {"service": name, "redirectUri": redirect},
                                                  timeout=45)
@@ -2607,7 +2620,11 @@ def post_mcp(req) -> None:
                 code, found = mcpservice.control(
                     "POST", "oauth/complete",
                     {"state": str(body.get("state", "")), "code": str(body.get("code", "")),
-                     **({"iss": body["iss"]} if isinstance(body.get("iss"), str) else {})},
+                     **({"iss": body["iss"]} if isinstance(body.get("iss"), str) else {}),
+                     # the provider's own answer when it sent no code
+                     # (access_denied …): the waiting sign-in ends now
+                     **({"error": str(body["error"])[:200]}
+                        if isinstance(body.get("error"), str) and body["error"] else {})},
                     timeout=45)
                 req.reply(200 if code == 200 else 409, {"complete": found})
         elif action == "tools":

@@ -30,6 +30,7 @@ from starlette.routing import Mount, Route
 
 from mcp import types
 from mcp.server.lowlevel import Server
+from mcp.shared.exceptions import MCPError
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 
 import upstream
@@ -82,6 +83,11 @@ class Gateway:
         return upstream.session(name, svc, self.store, self._auth_for(name, svc),
                                 workdir=self.state.root / "stdio")
 
+    async def refresh_on_reject(self, name: str, svc: dict) -> bool:
+        if self.oauth is None:
+            return False
+        return await self.oauth.refresh_on_reject(name, svc)
+
     def _fingerprints(self) -> dict:
         return {n: fingerprint(s) for n, s in self.state.services().items()
                 if s.get("enabled", True)}
@@ -131,7 +137,17 @@ class Gateway:
         svc = self.state.service(name)
         if not allowed or svc is None:
             return types.ListToolsResult(tools=[])
-        tools = await self._listed(grant, name, svc)
+        try:
+            tools = await self._listed(grant, name, svc)
+        except Exception as exc:  # noqa: BLE001 — said to the run, not hidden
+            # a listing that cannot be made is an error the run reads, with
+            # what a person must do (sign in again, a scope it needs) —
+            # never an empty list that reads as "this service has no tools"
+            self.state.record(grant.get("agent", ""), {
+                "service": name, "tool": "", "outcome": "refused",
+                "code": "sign-in-needed" if upstream.sign_in_needed(exc) else "upstream-error",
+                "detail": scrub(upstream.describe(exc))})
+            raise MCPError(code=-32001, message=scrub(upstream.describe(exc))) from None
         out = []
         for tool in tools:
             approved = allowed.get(tool.name)
@@ -151,14 +167,21 @@ class Gateway:
         that had served before and fails is closed and the listing tried once
         more on a fresh one — listing changes nothing upstream."""
         run = str(grant.get("tokenHash", ""))
-        for attempt in (0, 1):
+        refreshed = False
+        for attempt in (0, 1, 2):
             reused = False
             try:
                 async with self.pool.lease(run, name, svc) as (client, reused):
                     tools = await upstream.list_all_tools(client)
             except Exception as exc:
                 self.pool.broken(run, name, svc)
-                if attempt or not reused:
+                # a token the service refused is refreshed once, then the
+                # listing is tried again on a fresh session
+                if not refreshed and upstream.sign_in_needed(exc) and \
+                        await self.refresh_on_reject(name, svc):
+                    refreshed = True
+                    continue
+                if attempt >= 1 or not reused:
                     self.note_error(name, exc)
                     raise
                 continue
@@ -199,17 +222,25 @@ class Gateway:
                                     "the tool's definition changed since it was "
                                     "approved; an operator must review it",
                                     arguments)
-            try:
-                async with self.pool.lease(run, name, svc) as (client, _reused):
-                    with anyio.fail_after(self.call_timeout):
-                        result = await client.call_tool(tool, arguments)
-            except TimeoutError:
-                self.pool.broken(run, name, svc)
-                raise
-            except Exception as exc:
-                self.pool.broken(run, name, svc)
-                self.note_error(name, exc)
-                raise
+            for attempt in (0, 1):
+                try:
+                    async with self.pool.lease(run, name, svc) as (client, _reused):
+                        with anyio.fail_after(self.call_timeout):
+                            result = await client.call_tool(tool, arguments)
+                    break
+                except TimeoutError:
+                    self.pool.broken(run, name, svc)
+                    raise
+                except Exception as exc:
+                    self.pool.broken(run, name, svc)
+                    # a call the service refused for its token did not run
+                    # (401): after one refresh it is sent once more; any
+                    # other failure is never sent twice
+                    if not attempt and upstream.sign_in_needed(exc) and \
+                            await self.refresh_on_reject(name, svc):
+                        continue
+                    self.note_error(name, exc)
+                    raise
         except TimeoutError:
             return self._refuse(grant, name, tool, "timeout",
                                 f"no answer within {self.call_timeout:.0f}s", arguments)
@@ -339,6 +370,18 @@ class Gateway:
                 held["env"] = stored
                 self.store.set(name, held)
                 return JSONResponse({"ok": True, "stored": sorted(stored)})
+            if "clientSecret" in body:
+                # a client registered at the provider in advance: its secret
+                # (the id and method are in the registry, which holds no secret)
+                value = body.get("clientSecret")
+                if not isinstance(value, str) or len(value) > 8192:
+                    return JSONResponse({"error": "clientSecret is a string"}, status_code=400)
+                if value.strip():
+                    held["clientSecret"] = value.strip()
+                else:
+                    held.pop("clientSecret", None)
+                self.store.set(name, held)
+                return JSONResponse({"ok": True})
             key = body.get("apiKey")
             if not isinstance(key, str) or not key.strip() or len(key) > 8192:
                 return JSONResponse({"error": "apiKey is required"}, status_code=400)
@@ -390,6 +433,8 @@ class Gateway:
                               if isinstance(v, dict)}
         if auth == "oauth" and self.oauth is not None:
             out.update(self.oauth.status(name))
+            out["clientSecret"] = bool(self.store and
+                                       (self.store.get(name) or {}).get("clientSecret"))
         # drift as last observed, kept only for tools still approved (an
         # operator's re-approval clears it at the next reload of the config)
         approved = svc.get("approved") if isinstance(svc.get("approved"), dict) else {}

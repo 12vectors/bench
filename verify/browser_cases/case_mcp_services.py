@@ -154,12 +154,15 @@ class Mcp(unittest.TestCase):
                       " f.dispatchEvent(new Event('input', {bubbles: true})); return true; })()"):
             raise bv.CheckFailed(f"no field {sel}: {self.text(b)[:800]}")
 
-    def approve_tools_and_roles(self, b, name, roles=("coding", "reviewer")):
+    def approve_tools_and_roles(self, b, name, roles=("coding", "reviewer"), reads=()):
         detail = f'[data-mcpdetail="{name}"]'
         if not b.wait(f"document.querySelectorAll('{detail} [data-mcptool]').length > 0", 30):
             raise bv.CheckFailed(f"{name}'s tools were never listed: " + self.text(b)[:1200])
         b.eval(f"document.querySelectorAll('{detail} [data-mcptool]:not(:disabled)')"
                ".forEach(x => { x.checked = true; x.dispatchEvent(new Event('change', {bubbles: true})); }); true")
+        for tool in reads:      # the operator's decision that a tool only reads
+            b.eval(f"(() => {{ const s = document.querySelector('{detail} [data-mcpeffect=\"{tool}\"]');"
+                   " s.value = 'read'; s.dispatchEvent(new Event('change', {bubbles: true})); })()")
         for role in roles:
             b.eval(f"(() => {{ const x = document.querySelector('{detail} [data-mcprole=\"{role}\"]');"
                    " x.checked = true; x.dispatchEvent(new Event('change', {bubbles: true})); })()")
@@ -207,15 +210,28 @@ class Mcp(unittest.TestCase):
         self.type(b, "#mcp-add-name", "notes")
         self.type(b, "#mcp-add-url", f"http://127.0.0.1:{self.svc_port}/mcp")
         b.click('[data-mcpact="discover"]')
-        self.wait_text(b, ["OAuth 2.1", "registered automatically"])
+        self.wait_text(b, ["OAuth 2.1", "Automatic (dynamic client registration)", "Scopes to ask for"])
         shot("mcp-add-discovered-night")
-        # the sign-in page opens in a tab of its own: the case follows its
-        # redirect, as a person's browser would, back to the board
-        b.eval("window.__opened = null; window.open = u => { window.__opened = u; return null; }; true")
+        # every answer discovery gave can be changed: choosing a client
+        # registered in advance asks for its id, method and secret, and shows
+        # the redirect URI to register at the provider
+        b.eval("(() => { const s = document.querySelector('#mcp-add-registration');"
+               " s.value = 'pre-registered'; s.dispatchEvent(new Event('change', {bubbles: true})); })()")
+        self.wait_text(b, ["Client id", "Client secret", "Redirect URI", "/settings/mcp/callback"])
+        shot("mcp-add-pre-registered-night")
+        b.eval("(() => { const s = document.querySelector('#mcp-add-registration');"
+               " s.value = 'dynamic'; s.dispatchEvent(new Event('change', {bubbles: true})); })()")
+        if not b.wait("!document.querySelector('#mcp-add-client-id')", 5):
+            raise bv.CheckFailed("going back to automatic registration kept the client fields")
+        # the sign-in tab is opened on the click; a browser that blocks it
+        # gets a link to the sign-in page instead, which the case follows
+        # as a person would, back to the board
+        b.eval("window.open = () => null; true")
         b.click('[data-mcpact="add-save"]')
-        if not b.wait("!!window.__opened", 30):
-            raise bv.CheckFailed("Save and sign in opened no sign-in page: " + self.text(b)[:800])
-        url = b.eval("window.__opened")
+        link = "Array.from(document.querySelectorAll('a')).find(a => a.innerText.includes('Open the sign-in page'))"
+        if not b.wait(f"!!{link}", 30):
+            raise bv.CheckFailed("a blocked sign-in tab left no link: " + self.text(b)[:800])
+        url = b.eval(f"{link}.href")
         opener = urllib.request.build_opener(_NoRedirect)
         try:
             opener.open(url, timeout=20)
@@ -228,7 +244,15 @@ class Mcp(unittest.TestCase):
         self.wait_text(b, ["OAuth — signed in"])
         # the board opens the service and lists its tools after sign-in
         self.open_and_list(b, "notes")
-        self.approve_tools_and_roles(b, "notes")
+        # a new tool starts as Writes: the service's claim that it only
+        # reads is shown, not trusted
+        detail = '[data-mcpdetail="notes"]'
+        if not b.wait(f"document.querySelectorAll('{detail} [data-mcptool]').length > 0", 30):
+            raise bv.CheckFailed("the tools were never listed: " + self.text(b)[:1200])
+        self.assertEqual(b.eval(f"document.querySelector('{detail} [data-mcpeffect=\"get_note\"]').value"),
+                         "write")
+        self.wait_text(b, ["The service says it only reads"])
+        self.approve_tools_and_roles(b, "notes", reads=("get_note",))
         self.enable(b, "notes")
         svc = self.registry()["notes"]
         self.assertTrue(svc["enabled"])
@@ -255,7 +279,8 @@ class Mcp(unittest.TestCase):
         b.click("#mcp-add-ack")
         shot("mcp-add-stdio-daylight")
         b.click('[data-mcpact="add-stdio"]')
-        self.approve_tools_and_roles(b, "local-notes", roles=("coding",))
+        self.approve_tools_and_roles(b, "local-notes", roles=("coding",),
+                                     reads=("get_note", "env_keys", "pid"))
         svc = self.registry()["local-notes"]
         self.assertEqual(svc["transport"], "stdio")
         self.assertEqual(svc["env"], {"LOG_LEVEL": "info", "NOTES_TOKEN": {"secret": True}})
@@ -295,6 +320,13 @@ class Mcp(unittest.TestCase):
         self.assertIn("MCP services", row)
         self.assertIn("Coding agent", row)
         shot("mcp-launch-check-night")
+
+    def test_6_a_declined_sign_in_changes_nothing(self):
+        b = self.page()
+        b.goto("/settings/mcp/callback?error=access_denied&state=nobody-waits")
+        self.wait_text(b, ["Sign-in was not completed", "Nothing changed"])
+        self.wait_text(b, ["OAuth — signed in"])   # notes is still signed in
+        self.assertNotIn("error=", b.eval("location.href"), "no answer stays in the address")
 
     def test_5_narrow_in_both_themes(self):
         for dark in (True, False):
