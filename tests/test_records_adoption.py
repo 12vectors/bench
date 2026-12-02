@@ -246,6 +246,11 @@ IN_PLACE = {
                                    "verification's own fresh temporary directory",
     ("resultidentity", "env_key"): "an exclusive create (O_EXCL, 0600) of the "
                                    "machine-local key, never replaced",
+    ("mcppolicy", "_write"): "append-only sanitized registry history (open 'a') "
+                             "beside the registry's own atomic write",
+    ("mcpservice", "start"): "the MCP gateway's own log stream (open 'ab')",
+    ("mcpservice", "install"): "a stamp in the fresh staging runtime, written "
+                               "before the directory is moved into place",
 }
 
 

@@ -9,6 +9,7 @@ import { inspectConfiguration, wireAgents, wireDiagnostics } from './agents.js';
 import { openEditor } from './draft.js';
 import { wirePolicyEditor } from './policy.js';
 import { fetchSettings, settingsSection, wireSetup } from './setupcards.js';
+import { wireMcp } from './mcp.js';
 
 /* ── settings ─────────────────────────────────────────────────────────── */
 
@@ -39,6 +40,8 @@ const SETTINGS_SECTIONS = [
    'What must be true before work merges, and who may proceed over a rule.'],
   ['agents', 'Agents', 'Configure',
    'Which coding-agent harness and model each kind of run uses, and the prompt each is given.'],
+  ['mcp', 'MCP services', 'Configure',
+   'The MCP services agents may use, which roles see each one, and its sign-in.'],
   ['access', 'Agent access', 'Configure',
    'What each kind of agent run may do, and what is actually enforced.'],
   ['diagnostics', 'Diagnostics', 'Inspect',
@@ -297,6 +300,7 @@ function renderSettingsNow() {
   if (section === 'diagnostics') wireDiagnostics();
   if (section === 'agents') wireAgents(page);
   if (section === 'setup') wireSetup();
+  if (section === 'mcp') wireMcp(renderSettings);
 }
 
 export {

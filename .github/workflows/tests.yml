@@ -71,7 +71,13 @@ jobs:
       - name: Install markdown-it-py (site/requirements.txt)
         if: matrix.python-version == env.STRICT_PYTHON
         run: python3 -m pip install -r site/requirements.txt
-      - name: Preflight (node, lsof, markdown-it) — verify/preflight backend
+      - name: Build the MCP gateway runtime (its pinned, hashed lock)
+        if: matrix.python-version == env.STRICT_PYTHON
+        # into the checkout's gitignored manager/local/state/mcp/runtime,
+        # where tests/test_mcp_gateway.py finds it: verify/backend strips
+        # BENCH_MCP_TEST_PYTHON from the suite's environment
+        run: python3 manager/core/board.py --mcp-install
+      - name: Preflight (node, lsof, markdown-it, MCP runtime) — verify/preflight backend
         if: matrix.python-version == env.STRICT_PYTHON
         run: python3 verify/preflight backend --artifacts "$RUNNER_TEMP/bench-ci/preflight"
       - name: Strict, timed full suite — verify/backend --require-timing

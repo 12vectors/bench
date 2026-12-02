@@ -75,7 +75,7 @@ nothing beyond the code.
 - input, optional: ../../reference/screenshot.png — useful, not essential
 - input, non-input: https://example.com/background — context for people only
 - tool, required: check unit — or `command <prefix>`, `image-reading`,
-  `pdf-reading`, `capability <word>`
+  `pdf-reading`, `capability <word>`, `mcp <service>[/<tool>]`
 
 ## Acceptance
 

@@ -62,7 +62,8 @@ const INPUT_STATE = {
 function inputRows(found, opts) {
   const items = found.context || [];
   const hb = opts && opts.handbook
-    ? `<div class="lrows">${handbookPanel(found.handbook, opts.now)}</div>` : '';
+    ? `<div class="lrows">${handbookPanel(found.handbook, opts.now)}` +
+      `${mcpPanel(found.mcp, opts.mcpCalls)}</div>` : '';
   if (!items.length) {
     return `<div class="check-row none"><span class="glyph">—</span>` +
       `<span class="name">no approved context selected</span>` +
@@ -344,7 +345,7 @@ async function profileSheet(task, intent) {
     `Checked ${esc(fmtShort(Date.now() / 1000))} against current settings. ` +
     `This is not proof the run will succeed.</p>` +
     next +
-    `<div class="lrows">${rows.join('')}${handbookPanel(p.handbook)}</div>` +
+    `<div class="lrows">${rows.join('')}${handbookPanel(p.handbook)}${mcpPanel(p.mcp)}</div>` +
     `<p class="cscope">Launch only. Merge rules, Bench checks, CI and review ` +
     `are separate signals on the card.</p>` +
     `<details class="fold"><summary>Access details — commands, files and blocked capabilities</summary>` +
@@ -454,6 +455,59 @@ function handbookPanel(hb, now) {
     `</div>`;
 }
 
+/* The MCP services a run is (or would be) given through bench's gateway:
+   the role its purpose maps to, each granted service and its tools by the
+   name the run calls them, and what was left out and why. `calls` (the
+   Focus reading of a frozen run) adds the gateway's audit of what the run
+   actually called. Tokens are in no manifest, so none can be shown. */
+const MCP_ROLE = { coding: 'Coding agent', reviewer: 'Reviewer', planning: 'Planning',
+                   brain: 'Brain / knowledge' };
+
+function mcpCallLine(c) {
+  const when = c.at ? new Date(c.at * 1000).toISOString().slice(11, 19) : '--:--:--';
+  const what = c.outcome === 'ok' || c.outcome === 'error'
+    ? `${c.outcome}${c.ms != null ? ` · ${c.ms} ms` : ''}${c.bytes != null ? ` · ${c.bytes} B` : ''}`
+    : `${c.outcome || '?'} (${c.code || 'no code'})`;
+  return `${when}  ${c.service || '?'} / ${c.tool || '?'}  ${what}`;
+}
+
+function mcpPanel(m, calls) {
+  if (!m) return '';
+  const granted = m.services || [];
+  const omitted = m.omitted || [];
+  if (!granted.length && !omitted.length) return '';
+  const role = MCP_ROLE[m.role] || m.role || 'no role';
+  const tools = granted.reduce((n, s) => n + (s.tools || []).length, 0);
+  const label = granted.length
+    ? `${granted.length} service${granted.length === 1 ? '' : 's'}, ${tools} tool${tools === 1 ? '' : 's'}`
+    : 'none granted';
+  const why = `as ${role}` + (omitted.length ? ` · ${omitted.length} left out` : '') +
+    ' · reached only through bench\'s MCP gateway';
+  const fmt = m.toolName || '{server}__{tool}';
+  const lines = [];
+  for (const s of granted) {
+    lines.push(`${s.name}${s.description ? ' — ' + s.description : ''}`);
+    for (const t of s.tools || [])
+      lines.push(`  ${fmt.replace('{server}', s.name).replace('{tool}', t.name)}  (${t.effect})`);
+  }
+  for (const o of omitted) lines.push(`left out: ${o.name} — ${o.why}`);
+  let callsHtml = '';
+  if (calls) {
+    callsHtml = calls.length
+      ? `<details class="fold"><summary>MCP calls — ${calls.length} recorded by the gateway</summary>` +
+        `<pre>${esc(calls.map(mcpCallLine).join('\n'))}</pre>` +
+        `<details class="fold"><summary>Argument previews (scrubbed)</summary>` +
+        `<pre>${esc(calls.map(c => `${mcpCallLine(c)}\n    ${c.argsPreview || '(no arguments)'}` +
+          (c.detail ? `\n    ${c.detail}` : '')).join('\n'))}</pre></details></details>`
+      : lrow('MCP calls', 'no MCP calls', { mono: false, why: 'the gateway recorded none for this run' });
+  }
+  return `<div class="mcpctx">` +
+    lrow('MCP services', label, { mono: false, why }) +
+    (lines.length ? `<details class="fold"><summary>MCP services — tools and what was left out</summary>` +
+      `<pre>${esc(lines.join('\n'))}</pre></details>` : '') +
+    callsHtml + `</div>`;
+}
+
 /* The technical half: identities, hashes, where the policy came from. Real
    and checkable, and nobody reads it first — so it folds. Contents never
    appear here; the server's allowlist has none to send. */
@@ -489,7 +543,7 @@ function profileDetail(p) {
 
 export {
   copyButton, deniedRow, grantRows, guaranteeLines, handbookDetail, handbookLine,
-  handbookPanel, INPUT_STATE, inputRows,
+  handbookPanel, INPUT_STATE, inputRows, mcpCallLine, mcpPanel,
   INTENT_LABEL, isolated, isolationLine, LAUNCH_INTENTS, launchActionFor,
   lrow, PROFILE_INTENT_FOR, profileDetail, profileIntentFor, profileSheet,
   reviewIsIn, selectionRows

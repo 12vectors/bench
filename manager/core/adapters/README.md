@@ -285,6 +285,33 @@ An adapter that declares nothing is handed neither variable, its prompt
 carries no reporting section, and the board says *reporting unavailable*
 for its runs. That is the whole fallback, and it is a correct adapter.
 
+### MCP servers: only what bench hands the run
+
+A headless run must not inherit the MCP servers the operator configured
+for their own sessions: those carry the operator's tools and credentials,
+and nobody granted them to a review, a refinement or a Brain draft. So an
+adapter that can isolate MCP does it on **every** launch, whatever the
+intent, and declares `"mcp-isolation": "enforced"` in its
+`capabilities.json`.
+
+The claude adapter passes `--strict-mcp-config --mcp-config
+'{"mcpServers":{}}'` (`hook_settings.mcp_flags`, read by both `run` and
+`describe.py`), before `--disallowedTools`, which takes every argument
+after it. `run` refuses with exit 65 rather than launching without them.
+The config names nothing until bench's MCP gateway grants a run a
+service; an operator who wants a tool in headless runs registers it
+there, not in their own CLI config.
+
+An adapter that cannot do this lists `mcp-isolation` under `unsupported`
+with the reason. opencode does: `OPENCODE_CONFIG` merges with the
+operator's global and project config, and no way to switch off servers it
+cannot name has been verified, so the doctor and Settings say a run there
+may still reach the operator's own MCP servers — and bench grants such a
+run **no** gateway service (`mcpservice.plan` requires `mcp-isolation`
+enforced as well as `mcp-gateway`), so nothing of bench's is handed out
+beside servers bench cannot see. The launch check names the reason.
+Its rendering of a grant stays tested for the day it can be isolated.
+
 ### What an adapter has nothing to do with: verification
 
 A profile's named **checks** are not in `AGENT_PROFILE` and deliberately
@@ -374,6 +401,9 @@ learning anything about your vendor's rule syntax**. Two declarations:
                 does not grant reads narrowly, and the doctor says so
       refused   optional: why `run` would refuse this launch before the
                 vendor starts, or null
+      mcp       optional: `{strict, servers}` — whether the run is held to
+                the MCP config bench hands it, and which servers that
+                config names. Absent = this adapter does not isolate MCP
 
   Anything else is yours and is shown rather than interpreted. There is
   no `contextContents` key and there must never be one: an approved

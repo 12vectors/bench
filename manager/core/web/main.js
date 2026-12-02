@@ -197,6 +197,7 @@ function applyRoute(route, background) {
     S.activityBad = route.invalid === 'ctx' ? route.raw : null;
     if (route.view === 'settings') {
       S.settingsSection = route.invalid === 'section' ? route.raw : route.section || 'overview';
+      if (route.oauth) S.mcpCallback = route.oauth;
     }
     if (route.view === 'orchestrator') {
       // an unknown section or card is said in place, never swapped for

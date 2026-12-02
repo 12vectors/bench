@@ -64,7 +64,7 @@ should run read-only commands ({host_cli}git log, grep).
 
 {context}
 
-{verification}
+{mcp}{verification}
 
 {progress}
 

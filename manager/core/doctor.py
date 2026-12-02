@@ -237,6 +237,17 @@ def _finding(mode: str, name: str, outcome: str, about: str, detail: str, *,
     return found
 
 
+# The public name a higher module builds a finding by: an inspect hook
+# (below) reports in this module's vocabulary, never a second one.
+finding = _finding
+
+# Readings a higher module contributes to `inspect`, registered by the
+# board's composition (`board.wire`): this module may not import them, and
+# each is static by the same rule — it reads, and starts nothing. A hook
+# that raises is reported as a row rather than taking the diagnosis down.
+INSPECT_HOOKS: list = []
+
+
 # ── redaction ──────────────────────────────────────────────────────────
 #
 # A diagnosis names exact operator-local paths on purpose: "the input is
@@ -434,6 +445,16 @@ def inspect(worktree: Path | str | None = None) -> dict:
 
     # — bench's own broken documents, through bench's own resolver —
     findings += fixture_findings()
+
+    # — what higher modules read for themselves (MCP services, …) —
+    for hook in list(INSPECT_HOOKS):
+        try:
+            findings += hook()
+        except Exception as exc:  # noqa: BLE001 — one reading failing is a row
+            findings.append(_finding(
+                "inspect", getattr(hook, "__module__", "hook") or "hook", "failed",
+                "a reading another part of the board contributes",
+                f"it could not be read: {exc}"))
 
     return {
         "layout": layout,
@@ -868,7 +889,7 @@ def _describe_argv(seam: dict) -> tuple[list[str] | None, str]:
 
 
 def _describe(adapter: dict, seam: dict, intent: str,
-              found: dict) -> tuple[dict | None, str]:
+              found: dict, mcp: dict | None = None) -> tuple[dict | None, str]:
     """Ask the adapter what it would generate for one launch.
 
     The profile and the context reach it exactly as a launch sets them —
@@ -881,6 +902,12 @@ def _describe(adapter: dict, seam: dict, intent: str,
         return None, why
     env = dict(os.environ)
     env.pop("AGENT_MODEL", None)
+    # an MCP grant only when one is asked about: the describe a launch
+    # without a grant gets is described without one
+    env.pop("AGENT_MCP", None)
+    env.pop("BENCH_MCP_TOKEN", None)
+    if mcp is not None:
+        env["AGENT_MCP"] = json.dumps(mcp)
     env.update({
         "AGENT_MODE": intent,
         "AGENT_PROMPT": "a doctor's reading — nothing is launched from this",
@@ -1293,11 +1320,108 @@ def _stub_rows(adapter: dict, seam: dict, intent: str,
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+MCP_FIXTURE = "doctor-fixture"
+
+
+def _mcp_rows(adapter: dict, seam: dict, intent: str, found: dict) -> list[dict]:
+    """Whether the adapter renders an MCP gateway grant as bench means it:
+    the granted endpoint and nothing else, held to it where the harness can
+    be, and a grant that names anything but bench's loopback gateway
+    refused rather than rendered. Asked once per adapter, with a fixture
+    grant — no gateway, no service and no token are involved."""
+    port = config.setting("BOARD_MCP_PORT", "26072").strip() or "26072"
+    url = f"http://127.0.0.1:{port}/r/{MCP_FIXTURE}/mcp"
+    grant = {"v": 1, "services": [{"name": MCP_FIXTURE, "url": url,
+                                   "tools": ["read_note"]}]}
+    described, why = _describe(adapter, seam, intent, found, mcp=grant)
+    name = adapter["name"]
+    if described is None:
+        return [_finding("conformance", "mcp", "skipped",
+                         f"how the {name} adapter renders an MCP gateway grant",
+                         why, intent=intent)]
+    rows = []
+    mcp = described.get("mcp")
+    if not isinstance(mcp, dict):
+        return [_finding(
+            "conformance", "mcp", "skipped",
+            f"how the {name} adapter renders an MCP gateway grant",
+            "the adapter's describe says nothing about MCP, so it is handed "
+            "no gateway services", intent=intent,
+            remedy="Declare mcp-gateway in capabilities.json and report \"mcp\" "
+                   "from describe — see adapters/README.md.")]
+    servers = list(mcp.get("servers") or [])
+    ok = servers == [MCP_FIXTURE] and not described.get("refused")
+    rows.append(_finding(
+        "conformance", "mcp-servers", "passed" if ok else "failed",
+        "whether a granted MCP service reaches the run as bench's gateway "
+        "endpoint, and nothing besides it",
+        (f"the fixture grant rendered as {', '.join(servers)} at {url}" if ok else
+         described.get("refused") or f"the adapter rendered {servers or 'nothing'}"),
+        intent=intent,
+        remedy=None if ok else "The adapter must render exactly AGENT_MCP's "
+                               "services, at the URLs bench named."))
+    rules = mcp.get("rules")
+    if rules is not None:
+        fmt = (_adapter_mcp_format(adapter) or "{server}__{tool}")
+        want = fmt.replace("{server}", MCP_FIXTURE).replace("{tool}", "read_note")
+        good = list(rules) == [want] and want in _rule_text(described, "allow")
+        rows.append(_finding(
+            "conformance", "mcp-rules", "passed" if good else "failed",
+            "whether each granted MCP tool, and only it, became an allow-rule",
+            f"rules {', '.join(rules) or 'none'}; expected {want}",
+            intent=intent,
+            remedy=None if good else "One allow rule per granted tool, so a "
+                                     "headless run never stalls on a prompt."))
+    if mcp.get("strict"):
+        rows.append(_finding(
+            "conformance", "mcp-isolation", "passed",
+            "whether the run is held to the MCP servers bench hands it",
+            "strict: the run's MCP configuration is bench's alone; the "
+            "operator's own servers are not loaded", intent=intent))
+    else:
+        rows.append(_finding(
+            "conformance", "mcp-isolation", "deferred",
+            "whether the run is held to the MCP servers bench hands it",
+            f"the {name} harness cannot be held to bench's MCP configuration: "
+            f"servers configured globally for {name} may also reach the run",
+            intent=intent,
+            remedy=f"Keep {name}'s own global MCP configuration empty on this "
+                   "machine, or launch through a harness that enforces "
+                   "mcp-isolation."))
+    # a grant naming anything but the loopback gateway is refused
+    wrong = {"v": 1, "services": [{"name": MCP_FIXTURE,
+                                   "url": "https://example.com/mcp",
+                                   "tools": ["read_note"]}]}
+    refused, why = _describe(adapter, seam, intent, found, mcp=wrong)
+    held = refused is not None and bool(refused.get("refused"))
+    rows.append(_finding(
+        "conformance", "mcp-refusal", "passed" if held else "failed",
+        "whether a grant naming anything but bench's loopback gateway is "
+        "refused rather than rendered",
+        (refused.get("refused") if held else
+         why or "the adapter rendered a service outside the gateway"),
+        intent=intent,
+        remedy=None if held else "The adapter must refuse (exit 65) a grant "
+                                 "that is not bench's loopback endpoint."))
+    return rows
+
+
+def _adapter_mcp_format(adapter: dict) -> str:
+    path = Path(adapter["path"]) / "capabilities.json" if adapter.get("path") else None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8")) if path else {}
+    except (OSError, ValueError):
+        return ""
+    block = data.get("mcp") if isinstance(data.get("mcp"), dict) else {}
+    return block.get("toolName") if isinstance(block.get("toolName"), str) else ""
+
+
 def conformance(worktree: Path | str | None = None) -> list[dict]:
     """What the installed adapter generates, and what its own `run` does
     with it. No vendor binary, no model, no network — and nothing it
     creates outlives the call."""
     out = []
+    asked_mcp: set[str] = set()
     for intent in profiles.INTENTS:
         found = _intent_reading(intent, worktree)
         # The harness *this* intent rides (task 77) — read off the same
@@ -1328,6 +1452,9 @@ def conformance(worktree: Path | str | None = None) -> list[dict]:
             continue
         out += _conformance_rows(adapter, seam, intent, found)
         out += _stub_rows(adapter, seam, intent, found)
+        if adapter["name"] not in asked_mcp:
+            asked_mcp.add(adapter["name"])
+            out += _mcp_rows(adapter, seam, intent, found)
     return out
 
 
@@ -1798,6 +1925,7 @@ SETTING_AREAS = (
     ("scope", "Scope"),
     ("gate:", "Merge rules"),
     ("pending:", "Guarantees"),
+    ("mcp:", "MCP services"),
 )
 
 MODE_AREAS = {"conformance": "Adapter conformance",

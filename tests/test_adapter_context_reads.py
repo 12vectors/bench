@@ -341,7 +341,9 @@ class RunAndDescribeAgree(Fixture):
                 described = self._describe(values)
                 self.assertIsNone(described["refused"])
                 self.assertEqual(described["argv"], argv)
-                self.assertEqual(argv[4:], flags)
+                self.assertEqual(argv[4:7], ["--strict-mcp-config", "--mcp-config",
+                                             '{"mcpServers":{}}'])
+                self.assertEqual(argv[7:], flags)
                 settings = json.loads(argv[argv.index("--settings") + 1])
                 allow, deny = (settings["permissions"]["allow"],
                                settings["permissions"].get("deny", []))

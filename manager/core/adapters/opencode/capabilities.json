@@ -17,7 +17,8 @@
     "read-only-tools": "enforced",
     "shell-withheld": "enforced",
     "model-selection": "enforced",
-    "progress-report": "prefix-allowlist"
+    "progress-report": "prefix-allowlist",
+    "mcp-gateway": "enforced"
   },
   "conformance": {
     "_doc": [
@@ -47,8 +48,21 @@
     "reason": "orchestrator reasoning (task 139) is grounded in pinned context outside the checkout, and this adapter renders no exact read grant for it — so it does not list `reason` and bench refuses the launch by name rather than reasoning over inputs the run may not be able to read",
     "brain": "Brain drafting (task 175) reads the work root's pinned sources outside the checkout and must not read bench's private state inside it; this adapter renders neither an exact read grant nor a read deny-rule, so it does not list `brain` and bench refuses the launch by name before anything is paid for"
   },
+  "mcp": {
+    "_doc": [
+      "How this adapter hands a run bench's MCP gateway (AGENT_MCP): one",
+      "remote server per granted gateway endpoint in the run's own config",
+      "file (mktemp, removed at exit), its Authorization header holding the",
+      "run's token. The gateway enforces the grant; this adapter cannot",
+      "keep the operator's own MCP servers out (mcp-isolation, below).",
+      "The config shape is opencode's documented one, not yet run against",
+      "an installed opencode by bench's tests."
+    ],
+    "toolName": "{server}_{tool}"
+  },
   "unsupported": {
     "filesystem-sandbox": "opencode's permission rules are globs over tool inputs and command lines; they cannot confine a run's reads to a named set of files.",
-    "network-policy": "opencode exposes no network boundary this adapter could set"
+    "network-policy": "opencode exposes no network boundary this adapter could set",
+    "mcp-isolation": "OPENCODE_CONFIG is merged with the operator's global and project opencode.json, and no way to switch off MCP servers this adapter cannot name has been verified against the installed opencode — so a run may still reach the operator's own MCP servers"
   }
 }

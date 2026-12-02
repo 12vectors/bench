@@ -85,6 +85,20 @@ proposal or run. Unread survives navigation, reload and restart; nothing
 is marked read by looking. Browser notifications are off until you turn
 them on with a click ("Agent activity and the inbox" in `AGENTS.md`).
 
+Agents can be given **MCP services** — a code host, an issue tracker, a
+docs server — under bench's rules rather than your own CLI's: Settings →
+MCP services discovers how a service signs in (OAuth with automatic
+registration or a client you registered at the provider, an API key, or
+a program on this machine), keeps every credential in a gateway on
+loopback that the agent never sees past, and gives each role only the
+tools you approved — read-only roles only tools you marked Reads. Every
+call is recorded, a changed tool definition is withheld until reviewed,
+and a card can require a service (`- tool, required: mcp github/get_issue`)
+so its work does not start without it. Nothing is given until you add,
+review and enable a service, and a headless run never inherits your own
+MCP servers ("MCP services: registry, gateway and the prompt manifest" in
+`AGENTS.md`).
+
 **Docs: [bench.12vectors.com](https://bench.12vectors.com)** — guides,
 concepts, and a settings reference, every page of it generated from this
 repository's own markdown, so what the docs say and what bench does

@@ -212,6 +212,7 @@ class ClaudeRunScript(unittest.TestCase):
         args = self._run("work")
         self.assertEqual(self._flags(args),
                          ["-p", "do the task", "--settings", "<settings>",
+                          "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
                           "--permission-mode", "acceptEdits"])
         allow = self._settings(args)["permissions"]["allow"]
         self.assertIn("Bash(git commit:*)", allow)
@@ -222,6 +223,7 @@ class ClaudeRunScript(unittest.TestCase):
         args = self._run("act-pr")
         self.assertEqual(self._flags(args),
                          ["-p", "do the task", "--settings", "<settings>",
+                          "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
                           "--permission-mode", "acceptEdits"])
         self.assertIn("Bash(git push:*)", self._settings(args)["permissions"]["allow"])
 
@@ -237,6 +239,7 @@ class ClaudeRunScript(unittest.TestCase):
         args = self._run("review")
         self.assertEqual(self._flags(args),
                          ["-p", "do the task", "--settings", "<settings>",
+                          "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
                           "--permission-mode", "default",
                           "--disallowedTools", "Edit", "Write", "NotebookEdit"])
         allow = self._settings(args)["permissions"]["allow"]

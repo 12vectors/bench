@@ -42,6 +42,7 @@ last, where last-match-wins makes them beat every allow. Absent, every
 rule here is byte for byte what it was before profiles existed.
 """
 import json
+import re
 import os
 import sys
 
@@ -223,8 +224,58 @@ def bash_rules(mode: str, commands: list[str],
     return rules
 
 
+MCP_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+MCP_TOOL = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+MCP_URL = re.compile(r"^http://127\.0\.0\.1:(\d{1,5})/r/([a-z0-9][a-z0-9_-]{0,47})/mcp$")
+MCP_EXIT = 65
+
+
+class McpRefused(ValueError):
+    """AGENT_MCP names something bench's gateway would never hand out."""
+
+
+def mcp_grant(raw: str | None) -> list[dict]:
+    """The services bench's MCP gateway granted this run (AGENT_MCP), each
+    checked: a loopback gateway endpoint for that very service and tool
+    names that are names. Anything else refuses the launch."""
+    if not raw:
+        return []
+    try:
+        found = json.loads(raw)
+    except ValueError as exc:
+        raise McpRefused("AGENT_MCP does not parse") from exc
+    if not isinstance(found, dict) or found.get("v") != 1 \
+            or not isinstance(found.get("services"), list):
+        raise McpRefused("AGENT_MCP is not a version 1 grant")
+    services = []
+    for svc in found["services"]:
+        name = svc.get("name") if isinstance(svc, dict) else None
+        if not isinstance(name, str) or not MCP_NAME.match(name):
+            raise McpRefused(f"MCP service name {name!r} cannot be granted")
+        match = MCP_URL.match(str(svc.get("url", "")))
+        if not match or match.group(2) != name:
+            raise McpRefused(f"MCP service {name}: only bench's loopback "
+                             "gateway endpoint for that service may be granted")
+        tools = svc.get("tools")
+        if not isinstance(tools, list) or not tools or not all(
+                isinstance(t, str) and MCP_TOOL.match(t) for t in tools):
+            raise McpRefused(f"MCP service {name}: its tools are not names")
+        services.append({"name": name, "url": svc["url"], "tools": list(tools)})
+    return services
+
+
+def mcp_servers(grant: list[dict], token: str) -> dict:
+    """opencode's `mcp` block: one remote server per granted gateway
+    endpoint. The config file is the run's own (mktemp, 0600, removed when
+    the run ends), so the token is written there and nowhere else."""
+    return {s["name"]: {"type": "remote", "url": s["url"], "enabled": True,
+                        "headers": {"Authorization": f"Bearer {token}"}}
+            for s in grant}
+
+
 def build_config(mode: str, commands: list[str], model: str = "",
-                 profile: dict | None = None, progress: str | None = None) -> dict:
+                 profile: dict | None = None, progress: str | None = None,
+                 mcp: list[dict] | None = None, token: str = "") -> dict:
     config = {
         "$schema": "https://opencode.ai/config.json",
         "permission": {
@@ -236,6 +287,8 @@ def build_config(mode: str, commands: list[str], model: str = "",
     }
     if model:
         config["model"] = model
+    if mcp:
+        config["mcp"] = mcp_servers(mcp, token)
     return config
 
 
@@ -243,6 +296,12 @@ if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else "work"
     commands = split_commands(os.environ.get("AGENT_COMMANDS", ""))
     model = os.environ.get("AGENT_MODEL", "").strip()
+    try:
+        grant = mcp_grant(os.environ.get("AGENT_MCP"))
+    except McpRefused as exc:
+        print(f"opencode adapter: refusing the launch — {exc}", file=sys.stderr)
+        sys.exit(MCP_EXIT)
     print(json.dumps(build_config(
         mode, commands, model, load_profile(os.environ.get("AGENT_PROFILE")),
-        os.environ.get("AGENT_PROGRESS"))))
+        os.environ.get("AGENT_PROGRESS"), grant,
+        os.environ.get("BENCH_MCP_TOKEN", ""))))

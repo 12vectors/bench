@@ -96,6 +96,8 @@ import gitproc  # noqa: F401
 import gitrepo  # noqa: F401
 import httpd
 import inputs  # noqa: F401
+import mcppolicy  # noqa: F401
+import mcpservice
 import integration  # noqa: F401
 import operations  # noqa: F401
 import orchestrator  # noqa: F401
@@ -165,6 +167,13 @@ def wire() -> None:
     # frame announces a change; `state` only calls what it is handed
     if attention.wake not in state.BROADCAST_HOOKS:
         state.BROADCAST_HOOKS.append(attention.wake)
+    # the Configuration check's MCP rows: `doctor` sits below the gateway's
+    # supervisor and may not import it, so the reading is handed to it
+    if mcpservice.doctor_findings not in doctor.INSPECT_HOOKS:
+        doctor.INSPECT_HOOKS.append(mcpservice.doctor_findings)
+    # a card's `tool, required: mcp …` is read against the grant a launch
+    # would freeze (task: card-level MCP requirement)
+    inputs.MCP_PLAN = mcpservice.plan
 
 
 def refuse_broken_layout() -> None:
@@ -233,7 +242,19 @@ def main() -> None:
                         help="print the project setup guide (the same "
                              "reading as the browser's), or record a "
                              "decision with it; see --setup-guide --help")
+    parser.add_argument("--mcp-install", action="store_true",
+                        help="build the MCP gateway's runtime from its pinned "
+                             "lock (downloads from PyPI), and exit")
     argv = sys.argv[1:]
+    if "--mcp-install" in argv:
+        # The one other way to run what Settings → MCP services' armed
+        # "Install gateway runtime" runs. Nothing else installs it.
+        print("bench: building the MCP gateway runtime from "
+              "mcpgateway/requirements.lock (this downloads packages)…")
+        result = mcpservice.install()
+        print("bench: " + ("installed — " + result.get("how", "") if result.get("ok")
+                           else "not installed: " + str(result.get("why", ""))))
+        raise SystemExit(0 if result.get("ok") else 1)
     load_provider()
     wire()
     if "--setup-guide" in argv:
@@ -333,6 +354,11 @@ def main() -> None:
     # interrupted — is read at once rather than invented as a success. It
     # writes only its own machine-local record and launches nothing.
     threading.Thread(target=attention.beat, daemon=True).start()
+    # MCP services (Settings → MCP services): with no enabled service in
+    # manager/local/mcp.json the beat reads that file and does nothing. It
+    # starts the gateway, keeps its configuration current and sweeps the
+    # grants of runs that ended; it never installs the gateway runtime.
+    threading.Thread(target=mcpservice.loop, daemon=True).start()
     if config.SYNC:
         # Team mode: board commits publish themselves and a beat pulls what
         # the other boards published. Off, neither thread nor hook exists.

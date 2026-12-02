@@ -480,6 +480,11 @@ ADAPTER_CAPABILITIES = {
     "progress-report": "the run may run bench's progress shim (AGENT_PROGRESS) "
                        "and nothing else comes with that rule — what it "
                        "reports is shown as agent-reported, never as a result",
+    "mcp-isolation": "the run reaches only the MCP servers bench hands it — "
+                     "never the operator's own MCP configuration",
+    "mcp-gateway": "the run can be handed the MCP services its role may use, "
+                   "through bench's gateway, which holds their credentials "
+                   "and enforces the grant",
 }
 
 # Capabilities this card names so later members have one word for them,
@@ -3295,7 +3300,11 @@ PUBLIC = ("v", "intent", "why", "revision", "policyId", "runner", "source",
           "stage", "requestId", "resolved", "recorded", "agent", "review",
           # the handbook selection a run was given (task 203): identities,
           # revisions, omissions and diagnostics — never the entries' text
-          "handbook")
+          "handbook",
+          # the MCP services a run was granted (Settings → MCP services):
+          # names, tools, definition hashes and what was left out — never
+          # a token, which is in no manifest
+          "mcp")
 
 # Per-input keys that may be shown. Contents are never among them, and a
 # `why`/`remedy` is prose bench wrote rather than anything read off disk.

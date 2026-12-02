@@ -676,11 +676,26 @@ class Preflight(Fixture):
         self.commit()
         # `sh`, not the default lsof, so this holds on a machine without lsof
         r, data = self.run_entry("preflight", "backend", "--node", str(self.fake_node()),
-                                 "--require-module", "json", "--tool", "sh")
+                                 "--require-module", "json", "--tool", "sh",
+                                 "--mcp-runtime", sys.executable, "--mcp-module", "json")
         self.assertEqual(PASS, r.returncode, r.stdout + r.stderr)
         self.assertEqual("v22.0.0-fixture", data["node"]["version"])
         self.assertTrue(data["dependency"]["importable"])
         self.assertEqual(["sh"], list(data["tools"]))
+        self.assertTrue(data["mcpRuntime"]["importable"])
+
+    def test_backend_without_the_gateway_runtime_does_not_prepare(self):
+        # the gateway tests skip without a runtime, and verify/backend strips
+        # BENCH_MCP_TEST_PYTHON: the one built in the candidate is asked about
+        self.commit()
+        r, data = self.run_entry("preflight", "backend", "--node", str(self.fake_node()),
+                                 "--require-module", "json", "--tool", "sh")
+        self.assertEqual(SETUP, r.returncode, r.stdout + r.stderr)
+        self.assertIn("--mcp-install", data["reason"])
+        self.assertIn("skip", data["reason"])
+        self.assertFalse(data["mcpRuntime"]["importable"])
+        self.assertTrue(data["mcpRuntime"]["python"].endswith(
+            "manager/local/state/mcp/runtime/bin/python"))
 
     def test_backend_without_a_needed_tool_does_not_prepare(self):
         # task 180: the stop.sh tests skip without lsof, and verify/backend
@@ -990,7 +1005,7 @@ class Workflow(unittest.TestCase):
 
     def test_the_strict_leg_prepares_then_runs_the_strict_wrapper(self):
         order = ["actions/setup-node", "pip install -r site/requirements.txt",
-                 "verify/preflight backend", "verify/backend --require-timing",
+                 "board.py --mcp-install", "verify/preflight backend", "verify/backend --require-timing",
                  "verify/ci-summary", "actions/upload-artifact"]
         at = [self.text.index(step) for step in order]
         self.assertEqual(sorted(at), at)

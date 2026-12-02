@@ -79,6 +79,7 @@ import config
 import decisions
 import evidence
 import handbook
+import mcpservice
 import movements
 import orchestrator
 import profiles
@@ -1145,6 +1146,8 @@ def request(filename: str | None, need: str, *, via: str = "orchestrator",
         attach(found, filename, need, operation, bound, tasks, subject, question, ask)
         # the project handbook, as optional guidance (task 203)
         handbook.attach(found, "reason")
+        # MCP services the Planning role may use (read tools only)
+        mcpservice.attach(found, "reason")
         profiles.pin(found)
         inputs_ = delivered(found)
 
@@ -1235,7 +1238,7 @@ def _launch(job: dict, found: dict, prompts: dict | None = None) -> None:
         "stage": job["stage"], "card": job["card"],
         "inputs": _inputs_text(job), "contract": contract_text(job),
         "guidance_read_only": fields["guidance_read_only"],
-        "context": profiles.prompt_block(manifest)},
+        "context": mcpservice.with_context(profiles.prompt_block(manifest), manifest)},
         main=prompts.get("main"), guidance=prompts.get("guidance"))
     prompt = composed["text"]
     job["prompt"] = composed["identity"]

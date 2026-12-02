@@ -40,7 +40,7 @@ composition.
 ```architecture current
 L0  gitproc records redact brainchange
 L1  config
-L2  githost assets agreements operations decisiontrace
+L2  githost assets agreements operations decisiontrace mcppolicy
 L3  state reports templates gitrepo verifierreport workbase
 L4  taskfiles
 L5  plans profiles execowner movements decisions brain
@@ -53,7 +53,7 @@ L11 acceptance callers
 L12 gates brainreviews
 L13 required orchestrator
 L14 doctor
-L15 commands drive events sync
+L15 commands drive events sync mcpservice
 L16 changes brainwrite reportfiling integration
 L17 completion
 L18 stacks
@@ -250,8 +250,12 @@ and `reviews`: a card's required information — the `## Inputs and
 required tools` contract in its brief, the references the brief names,
 whether the run that would start can use each of them, the bounded check
 that retrieves a remote one, and what a launch is given. It imports
-`config`, `profiles`, `records`, `redact`, `state` and `taskfiles`, and
-nothing above them: `agents` asks it before a launch and adds its inputs
+`config`, `mcppolicy`, `profiles`, `records`, `redact`, `state` and
+`taskfiles`, and nothing above them. A card's `mcp` tool needs what a
+launch would be granted, which `mcpservice` (L15) answers: `board.wire`
+hands `mcpservice.plan` down as `inputs.MCP_PLAN`, the precedent
+`doctor.INSPECT_HOOKS` set, and an unwired `inputs` reads the requirement
+blocked rather than guessing. `agents` asks it before a launch and adds its inputs
 to the manifest before the pin, `routes` asks it before a move into
 in-progress and for the Inputs tab. The policy lives here and not in
 `taskfiles.move_task`, which stays a primitive.
@@ -476,7 +480,7 @@ be checked against it when they land. Not enforced.
 ```architecture proposed
 L0  gitproc records redact brainchange
 L1  config
-L2  state reports templates gitrepo assets verifierreport agreements operations workbase decisiontrace
+L2  state reports templates gitrepo assets verifierreport agreements operations workbase decisiontrace mcppolicy
 L3  githost
 L4  taskfiles
 L5  profiles plans execowner movements decisions brain
@@ -488,7 +492,7 @@ L10 progress checkload
 L11 acceptance callers
 L12 gates brainreviews
 L13 required doctor orchestrator
-L14 events drive sync commands
+L14 events drive sync commands mcpservice
 L15 changes brainwrite reportfiling integration
 L16 completion
 L17 stacks
@@ -582,6 +586,8 @@ neither.
 | progress records | `progress` | `progress._LOCK` | no |
 | required-check batches, review-entry record | `required` | `required._LOCK`, `_ON_REVIEW_LOCK` | no |
 | refinement jobs | `refine` | the refine registry | no |
+| MCP service registry (`manager/local/mcp.json`), its history | `mcppolicy` | `mcppolicy._LOCK`, held to the revision the page read | yes |
+| MCP gateway configuration, per-run grants | `mcpservice` (`agents` decides when to issue and revoke) | `mcpservice._LOCK` | yes |
 | report filing operations, the Brain's review index (task 169) | `reportfiling` (`agents` decides when to file) | `reportfiling.LOCK`, interprocess | yes |
 | orchestrator reasoning jobs, facts documents, retained responses (task 139) | `reasoning` | `reasoning.LOCK` | no |
 | Brain drafting requests: conversation, rounds, validated proposal, source bindings (task 175) | `braindraft` (the entry itself is `brainwrite`'s) | `braindraft.LOCK` | no |
@@ -634,6 +640,9 @@ execowner.ensure_installation_id
 gates.override
 gates.record_verdict
 integration.record_attempt
+mcppolicy._write
+mcpservice.issue
+mcpservice.write_config
 operations.begin
 operations.queue_remove
 operations.queue_sync
@@ -832,5 +841,5 @@ function-imports 0
 private-reaches 0
 dynamic-patch-targets 3
 provider-vocabulary 180
-routes 203
+routes 215
 ```

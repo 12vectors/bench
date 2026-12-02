@@ -523,6 +523,8 @@ function inputRowHtml(t, r, i, kind) {
     `<div class="dim">${esc(meta)}</div>` +
     (r.why && r.status !== 'available' ? `<div>${esc(r.why)}</div>` : '') +
     (r.remedy && r.status !== 'available' ? `<div><b>Fix:</b> ${esc(r.remedy)}</div>` : '') +
+    (r.runtime && r.status !== 'available' ? `<div class="sub">This holds only at the moment: a move into In Progress ` +
+      `is not refused for it, and the launch checks it again.</div>` : '') +
     (r.how ? `<div class="dim">${esc(r.how)}</div>` : '') +
     (r.delivery && r.status === 'available' ? `<div class="dim">Delivered as a ${esc(r.delivery)}.</div>` : '') +
     controls + `</li>`;
@@ -564,7 +566,8 @@ function inputsHtml(t) {
     `<p>${esc(d.distinctions)}</p><p>${esc(d.coverage)}</p>` +
     `<p>Write an entry as <code>- input, required: ../../reference/spec.md — why</code> or ` +
     `<code>- tool, required: check unit</code>. Tools bench can verify: <code>check &lt;name&gt;</code>, ` +
-    `<code>command &lt;prefix&gt;</code>, <code>capability &lt;word&gt;</code>, <code>image-reading</code>, <code>pdf-reading</code>.</p>` +
+    `<code>command &lt;prefix&gt;</code>, <code>capability &lt;word&gt;</code>, <code>image-reading</code>, <code>pdf-reading</code>, ` +
+    `<code>mcp &lt;service&gt;[/&lt;tool&gt;]</code> (an MCP service the run is granted through bench's gateway).</p>` +
     `</div></details>`;
   const section = d.section || {};
   const empty = !d.inputs.length && !d.tools.length && !section.present &&

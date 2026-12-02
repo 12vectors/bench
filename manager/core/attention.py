@@ -67,6 +67,7 @@ person (`WAITING`: a question, a proposal to review) stays unread.
 
 from __future__ import annotations
 
+import hashlib
 import re
 import threading
 import time
@@ -75,6 +76,8 @@ from datetime import datetime, timezone
 import braindraft
 import config
 import decisions
+import mcppolicy
+import mcpservice
 import progress
 import reasoning
 import records
@@ -87,12 +90,13 @@ KIND = "bench-attention"
 
 STATES = ("running", "needs-answer", "answer-ready", "proposal-ready", "applied",
           "finished", "declined", "failed", "cancelled", "interrupted", "unknown",
-          "closed", "resolved")
+          "closed", "resolved", "needs-attention")
 # the states a person should notice: a transition into one is unread until
 # acknowledged. `running`, `closed` (discarded, superseded — a person's own
 # act) and `resolved` (an answer someone already gave) are not.
 NOTABLE = {"needs-answer", "answer-ready", "proposal-ready", "applied", "finished",
-           "declined", "failed", "cancelled", "interrupted", "unknown"}
+           "declined", "failed", "cancelled", "interrupted", "unknown",
+           "needs-attention"}
 WORDS = {
     "running": "Running",
     "needs-answer": "Needs your answer",
@@ -107,9 +111,10 @@ WORDS = {
     "unknown": "Outcome unknown",
     "closed": "Closed",
     "resolved": "Answered or withdrawn",
+    "needs-attention": "Needs you in Settings",
 }
 # what still waits on a person: the baseline leaves these unread
-WAITING = {"needs-answer", "proposal-ready"}
+WAITING = {"needs-answer", "proposal-ready", "needs-attention"}
 WAKE_TYPES = {"board", "agents", "progress", "brain"}
 
 MAX_TITLE = 140
@@ -461,6 +466,49 @@ def _questions(tasks: list[dict], skipped: set | None = None) -> list[dict]:
     return out
 
 
+def _mcp_services() -> list[dict]:
+    """An MCP service that needs a person: an enabled OAuth service whose
+    sign-in lapsed or whose renewal failed, or one whose approved tools
+    changed upstream. Read from the gateway's cached status; nothing is
+    probed. With no enabled service there is nothing to read. A gateway
+    that cannot be read is a source that could not be read — the caller
+    keeps what it last said."""
+    enabled = [s for s in (mcppolicy.read()["doc"].get("services") or [])
+               if s.get("enabled")]
+    if not enabled:
+        return []
+    gateway = mcpservice.status()
+    if not gateway.get("running"):
+        raise RuntimeError("the MCP gateway is not running")
+    out = []
+    for svc in enabled:
+        name = svc["name"]
+        seen = (gateway.get("services") or {}).get(name) or {}
+        auth = (svc.get("auth") or {}).get("kind", "none")
+        why, key = [], []
+        if auth == "oauth" and (not seen.get("signedIn") or seen.get("refreshError")):
+            err = str(seen.get("refreshError") or "")
+            why.append("sign-in needed" + (" — renewal failed" if err else ""))
+            key.append("signin:" + hashlib.sha256(err.encode()).hexdigest()[:10])
+        drift = seen.get("drift") or {}
+        if drift:
+            why.append(f"{len(drift)} tool{'s' if len(drift) != 1 else ''} changed upstream "
+                       "— withheld until reviewed")
+            key.append("drift:" + hashlib.sha256(
+                ",".join(sorted(drift)).encode()).hexdigest()[:10])
+        if not why:
+            continue
+        out.append(_item(
+            id=f"mcp:{name}", kind="mcp-service", purpose="mcp-service",
+            state="needs-attention", label="; ".join(why).capitalize(),
+            key="needs-attention:" + "/".join(key),
+            title=f"MCP service · {name}", card=None, owner="you", at=None,
+            open=None, href="/settings/mcp",
+            note="Agents are given this service only once it is signed in, "
+                 "and a changed tool only once you approve it again."))
+    return out
+
+
 def project(board: dict | None = None) -> list[dict]:
     """Every item the sources hold now. A read of records already kept —
     except that reading the Brain's drafts removes a private seed draft's
@@ -485,7 +533,8 @@ def _project(board: dict | None = None) -> tuple[list[dict], set]:
                        ("ask", lambda: _ask_items(every, skipped)),
                        ("brain", _drafts),
                        ("refine", lambda: _refinements(by_file)),
-                       ("question", lambda: _questions(every, skipped))):
+                       ("question", lambda: _questions(every, skipped)),
+                       ("mcp", _mcp_services)):
         try:
             out.extend(part())
         except Exception:     # noqa: BLE001 — one source failing hides only itself

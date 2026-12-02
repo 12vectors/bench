@@ -302,7 +302,8 @@ class TheSiteOffersBothInstalls(unittest.TestCase):
         # 181) after that.
         self.assertEqual([VENDORED, EXTERNAL,
                           "/guides/set-up-with-your-coding-agent/",
-                          "/guides/orchestration/", "/guides/ask-orchestrator/"], guides)
+                          "/guides/orchestration/", "/guides/ask-orchestrator/",
+                          "/guides/mcp-services/"], guides)
 
     def test_the_landing_page_offers_both(self):
         home = self.page("/")

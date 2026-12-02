@@ -45,6 +45,8 @@ is shown rather than interpreted):
               (AGENT_GUIDANCE) as the exact read grants generated for
               them: name, path, kind, sha256 and the rule text. Generated
               permission metadata — not evidence the vendor honoured it
+    mcp       {strict, servers}: whether the run is held to the MCP config
+              bench hands it, and which servers that config names
     refused   why `run` would refuse the launch before the vendor starts
               (an approved input it cannot grant exactly), or null
 """
@@ -65,13 +67,17 @@ def described() -> dict:
     profile = hook_settings.load_profile(os.environ.get("AGENT_PROFILE"))
     refused = None
     try:
+        mcp = hook_settings.mcp_grant(os.environ.get("AGENT_MCP"))
+    except hook_settings.McpRefused as exc:
+        mcp, refused = [], str(exc)
+    try:
         reads = hook_settings.approved_reads(os.environ.get("AGENT_CONTEXT"),
                                              os.environ.get("AGENT_GUIDANCE"))
     except hook_settings.ReadRefused as exc:
         reads, refused = [], str(exc)
     try:
         settings = hook_settings.settings(mode, commands, profile,
-                                          os.environ.get("AGENT_PROGRESS"), reads)
+                                          os.environ.get("AGENT_PROGRESS"), reads, mcp)
     except hook_settings.ReadRefused as exc:
         refused = refused or str(exc)
         settings = hook_settings.settings(mode, commands, None,
@@ -81,6 +87,7 @@ def described() -> dict:
     argv = ["-p", prompt, "--settings", json.dumps(settings)]
     if model:
         argv += ["--model", model]
+    argv += hook_settings.mcp_flags(mcp)
     argv += hook_settings.launch_flags(mode)
     withheld = hook_settings.DISALLOWED_TOOLS.get(mode) or []
     read_only = all(t in withheld for t in hook_settings.READ_ONLY_TOOLS)
@@ -112,6 +119,11 @@ def described() -> dict:
         # why `run` would refuse this launch before the vendor starts, or
         # None; `argv` is then what it would have been without the reads
         "refused": refused,
+        # the MCP servers the run may reach: only the config bench hands
+        # it (strict), never the operator's own servers. `servers` names
+        # what that config lists — nothing until the MCP gateway grants
+        "mcp": {"strict": True, "servers": [s["name"] for s in mcp],
+                "rules": hook_settings.mcp_rules(mcp)},
         # this adapter's own half, shown rather than interpreted
         "settings": settings,
         "hooks": sorted(settings.get("hooks") or {}),

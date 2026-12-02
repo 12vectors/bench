@@ -38,7 +38,7 @@ the same turn.
 
 {context}
 
-{verification}
+{mcp}{verification}
 
 {acceptance}
 

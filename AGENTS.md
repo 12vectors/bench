@@ -61,7 +61,7 @@ private name of another, and `board.py` imports every core module at
 startup:
 
 ```
-gitproc / records / redact / brainchange < config < githost / assets / agreements / operations / decisiontrace < state / reports / templates / gitrepo / verifierreport / workbase < taskfiles < plans / profiles / execowner / movements / decisions / brain < gatepolicy / reviews / inputs / basechoice / handbook / adoption / braincomments < evidence / resultidentity / artifacts / seedsources < staleness < verify < progress / checkload < acceptance / callers < gates / brainreviews < required / orchestrator < doctor < commands / drive / events / sync < changes / brainwrite / reportfiling / integration < completion < stacks < delivery / stackactions / results / cycletime < agentsettings < settings < setupbase / appinspect < agents / previews / readiness < setuptasks < setupguide < phases < phasescope / archiveall < refine / reasoning / coordinate / braindraft < recovery / brainreconcile / brainthreads < scheduler < ask / attention < routes / watch < httpd < board
+gitproc / records / redact / brainchange < config < githost / assets / agreements / operations / decisiontrace / mcppolicy < state / reports / templates / gitrepo / verifierreport / workbase < taskfiles < plans / profiles / execowner / movements / decisions / brain < gatepolicy / reviews / inputs / basechoice / handbook / adoption / braincomments < evidence / resultidentity / artifacts / seedsources < staleness < verify < progress / checkload < acceptance / callers < gates / brainreviews < required / orchestrator < doctor < commands / drive / events / sync / mcpservice < changes / brainwrite / reportfiling / integration < completion < stacks < delivery / stackactions / results / cycletime < agentsettings < settings < setupbase / appinspect < agents / previews / readiness < setuptasks < setupguide < phases < phasescope / archiveall < refine / reasoning / coordinate / braindraft < recovery / brainreconcile / brainthreads < scheduler < ask / attention < routes / watch < httpd < board
 ```
 
 - `gitproc.py` — running git so a read stays a read: the read verbs, the
@@ -161,7 +161,9 @@ gitproc / records / redact / brainchange < config < githost / assets / agreement
   a launch adds to its manifest before the pin. One resolver for the
   Inputs tab, the move into in-progress and every implementation launch;
   reading it fetches nothing (see "Required information: inputs and
-  tools")
+  tools"). A card's `mcp` tool is read against `mcpservice.plan`, handed
+  over as `inputs.MCP_PLAN` by `board.wire`, and against the registry
+  (`mcppolicy`)
 - `basechoice.py` — choosing a card's work base (task 150): the
   application base, or a declared dependency's committed work in Review.
   `assess` reads local refs and parsed cards only; `decide` writes the
@@ -277,6 +279,14 @@ gitproc / records / redact / brainchange < config < githost / assets / agreement
   failures counted rather than raised. Imports `config`, `records` and
   `redact`; reading it writes and launches nothing (see "The decision
   trace: why it acted, and why it did not")
+- `mcppolicy.py` — MCP services, the registry half: the machine-local
+  `manager/local/mcp.json` (no secret in it), its validation, the roles
+  that map bench's agent purposes onto services (`ROLES`), what a run of
+  an intent may see (`visible`), what the gateway is told
+  (`gateway_config`), the one prompt manifest every agent is given
+  (`prompt_block`), and which tool names an agent's harness can call
+  (`tool_unusable`). Imports `config`, `records` and `redact` (see "MCP
+  services: registry, gateway and the prompt manifest")
 - `movements.py` — who last moved a card, and whether that makes it this
   board's to orchestrate (task 138, D1): each move's provenance read back
   from the `Bench-Move` trailers `taskfiles` writes on a move's commit and
@@ -315,6 +325,18 @@ gitproc / records / redact / brainchange < config < githost / assets / agreement
   table that says which distances were *not* taken
 - `commands.py` — local commands: a project's chores run against a
   task's worktree
+- `mcpservice.py` — the board's side of the MCP gateway: the gateway's
+  own runtime (built only by an explicit install, from the hash-pinned
+  lock in `mcpgateway/requirements.lock`), its process (started,
+  re-adopted only when provably bench's own, stopped), its control API,
+  and each run's grant — issued at launch as `AGENT_MCP` plus a run
+  token, revoked when the run ends, expired and swept otherwise; what a
+  run of an intent would be granted (`plan`, the one reading a launch
+  freezes and a card's `mcp` requirement is checked against); where an
+  OAuth sign-in returns (`redirect_base`) and the gateway's port, moved
+  and written down when something else holds it; a run's MCP calls read
+  back for Focus, and the Configuration check's static MCP rows (handed to
+  `doctor` by `board.wire`)
 - `events.py` — ingests NORMALIZED events (the adapter contract), session registry
 - `drive.py` — runs the project driver, tracks the one live drive; owns
   scrubbing a drive's log (`scrub`), and calls what composition
@@ -539,7 +561,10 @@ gitproc / records / redact / brainchange < config < githost / assets / agreement
   module at the top and loads the selected hosting provider before it
   serves, so a running board executes the code that was on disk when it
   started, and `wire` is the one place a lower module is told about a
-  higher one (`drive.on_ended` ← `previews.record_last`)
+  higher one (`drive.on_ended` ← `previews.record_last`, the
+  Configuration check's MCP rows: `doctor.INSPECT_HOOKS` ←
+  `mcpservice.doctor_findings`, and a card's MCP requirement:
+  `inputs.MCP_PLAN` ← `mcpservice.plan`)
 
 ## Agent adapters
 
@@ -569,11 +594,348 @@ what it can genuinely enforce in a `capabilities.json`, so a profile may
 refuse rather than claim a guarantee the vendor cannot make — see
 "Execution profiles and approved context".
 
+No run inherits the operator's own MCP servers. An adapter that can hold
+its vendor to the MCP configuration bench hands it does so on every
+launch and declares `mcp-isolation` enforced: the claude adapter passes
+`--strict-mcp-config` with a config that names nothing until bench's MCP
+gateway grants a run a service. One that cannot (opencode, today) lists
+`mcp-isolation` as unsupported, with the reason, rather than claiming it.
+See "MCP servers: only what bench hands the run" in
+`manager/core/adapters/README.md`.
+
 Adapters translate their vendor's events into the board's normalized
 schema at the edge — core never sees vendor payloads. That is what keeps
 the board's own code free of any one vendor: swapping adapters swaps the
 binary that does the work, not the board. The full contract, including
 the event schema, lives in `manager/core/adapters/README.md`.
+
+## MCP services: registry, gateway and the prompt manifest
+
+Agents can be given MCP services — a code host, an issue tracker, a docs
+server — under bench's rules: chosen per role, signed in to once,
+reached only through bench, recorded, and explained to the agent in its
+prompt. Nothing is given until a person adds a service, reviews its tools,
+chooses who may see it and enables it. With no service, a run is given
+none, and the operator's own MCP configuration never reaches it (see
+"Agent adapters").
+
+**Settings → MCP services** lists every service: name and description,
+URL, authentication and its state (`OAuth — signed in`, `sign-in needed`,
+`API key — stored`, `None`), when its token expires and whether it renews,
+an Enabled/Disabled switch (armed, then fired), and the roles it is
+visible to. **+ Add service** is a sequence of separate acts, and nothing
+is granted to any run until the last:
+
+1. **Name and URL**, then **Discover**: the gateway probes the URL and
+   reads its protected-resource and authorization-server metadata
+   (RFC 9728, RFC 8414, OIDC discovery). It follows redirects (at most 3,
+   never from https to http) and saves the final URL; asks a service that
+   refuses a POST as a legacy SSE endpoint; and asks a service with no
+   protected-resource metadata for the 2025-03-26 spec's
+   authorization-server metadata at its own origin. It says whether the
+   service takes OAuth (and via which issuer, which scopes, whether a
+   client registers itself or must be registered at the provider first,
+   and which token-endpoint methods it accepts), an API key, or nothing.
+   Nothing is stored. **Discovery is a proposal**: transport (Streamable
+   HTTP or SSE), authentication (none, OAuth or an API key), the scopes
+   asked for and how the client is registered are all choices the page
+   preselects and the operator may change.
+2. **Save**: the service is saved **disabled and visible to no role**. An
+   API key, or a pre-registered client's secret, typed here is sent once,
+   to the gateway's token store; the registry keeps only the client id
+   and its token-endpoint method.
+3. **Sign in** (OAuth): the gateway registers a client by dynamic client
+   registration, or uses one the operator registered at the provider in
+   advance (as GitHub, Google, Slack and Atlassian-style providers
+   require: its client id, its secret, and `client_secret_basic`,
+   `client_secret_post` or `none`), and starts the authorization-code flow
+   with PKCE. The sign-in tab is opened on the click, so a browser does
+   not block it as a popup; one that does gets a link to the sign-in page
+   instead. The page returns to the **redirect URI**
+   (`BOARD_MCP_REDIRECT_BASE` + `/settings/mcp/callback`, by default the
+   board on loopback, `http://127.0.0.1:<BOARD_PORT>`), whose page posts
+   the code — or the provider's refusal — back. That GET writes nothing. The
+   redirect URI is shown with a Copy button, because a client registered in
+   advance must be registered with exactly it. **Signing in again keeps the
+   tokens already held until the new ones arrive**: a sign-in that is
+   declined (`access_denied`) or abandoned changes nothing.
+4. **Tools**: the gateway lists them live. Tick the ones agents may use and
+   say what each does (**Reads** or **Writes**). A new tool starts as
+   **Writes**: a service's own claim that a tool only reads
+   (`readOnlyHint`) is shown beside it and not trusted, so a read-only role
+   is given a tool only once a person marks it Reads. Ticking approves that
+   tool's exact definition — its description, schema and annotations, by
+   sha256.
+5. **Description, usage and roles**, then **Save** and **Enable**.
+
+**Scopes.** The scopes asked for are the operator's (prefilled from the
+service's challenge or its protected-resource metadata); empty asks for
+what the service advertises. A call refused with `403 insufficient_scope`
+records the scope it needed: the row says *a call needs the scope … —
+sign in again*, and the next sign-in asks for both.
+
+**A card can require a service.** `- tool, required: mcp github/get_issue`
+(or `mcp github` for the service) in a card's `## Inputs and required
+tools` holds implementation until the run that would start is granted it,
+read from the same plan a launch freezes into its manifest
+(`mcpservice.plan`, wired into `inputs` by `board.wire()`). The Inputs tab
+names the first reason it is not, configuration first — not registered,
+disabled, not visible to the run's role, no such approved tool, a writing
+tool for a read-only role (never granted because a card asks), a name no
+harness can call, a harness that cannot be isolated — then this moment's:
+signed out, a scope it needs, a secret not stored, the gateway not running,
+the tool withheld for a changed definition. A person's move into In
+Progress is refused only for configuration; the launch is refused for
+both, and once more after the grant is frozen, so a sign-in that lapses in
+between refuses the launch with nothing started. The prompt's Inputs list
+names the tool as the run calls it (`mcp__github__get_issue`). A tool lost
+during a run (an expiry, a drift) is not watched for: the gateway refuses
+the call, and its audit shows it.
+
+**Not supported, and said so:** `private_key_jwt` client authentication,
+client-ID metadata documents (a board on loopback cannot publish one), API
+keys in a URL's query string, several accounts for one service (register it
+twice, under two names), and MCP resources, prompts, progress,
+cancellation and elicitation — only tools pass through the gateway.
+
+**A program on this machine (stdio).** **+ Add service** also takes a
+program instead of a URL: one argument per line (the program named on PATH
+or by an absolute path, never a shell — `bash -c …` is refused), its
+non-secret environment (`NAME=value`), and its secrets, sent once to the
+gateway's token store and kept in the registry only by name
+(`{"secret": true}`). Saving it needs **I understand this runs a program
+on this machine** ticked (`acknowledged: ["runs-program"]`): it runs inside
+the gateway's environment with no sandbox. The gateway starts it in
+`manager/local/state/mcp/stdio/<name>/` with a minimal environment — `HOME`
+there, a locale, what the SDK inherits (PATH, a terminal and user name),
+its literals and its secrets — and never the gateway's own settings, the
+store's passphrase or a run's token; its stderr is appended to
+`stdio/<name>.log`. Variables that decide which code runs (`PATH`,
+`LD_*`, `PYTHONPATH`, `NODE_OPTIONS`, …) and bench's own (`BENCH_*`,
+`BOARD_*`, `AGENT_*`) cannot be set, and a value or argument that looks
+like a credential is refused. A stdio service is usable once every secret
+it names is stored; its row says which are not. Listing its tools starts
+it once. To change its program, remove it and add it again.
+
+| Role | Agent purposes | Sees |
+| --- | --- | --- |
+| Coding agent | Implementation, PR fixes (`work`, `act-pr`) | read and write tools |
+| Reviewer | PR review, relevance review (`review`) | **read** tools only |
+| Planning | Card refinement, orchestrator reasoning (`refine`, `reason`) | **read** tools only |
+| Brain / knowledge | Brain Agent drafting rounds (`brain`) | **read** tools only |
+
+`mcppolicy.ROLES` is the one table; a new kind of agent gets a role there.
+A Brain seed draft and a classification evaluation are given no MCP
+service, as they are given no handbook: each reads exactly the sources a
+person approved for it. Refinement, reasoning (an Ask included) and a
+Brain drafting round are told about their services at the end of
+`{context}`, in the same common block.
+
+### The gateway: a terminating proxy, not a relay
+
+`manager/core/mcpgateway/` is a separate program on loopback
+(`BOARD_MCP_PORT`, 26072), built on the reference Python MCP SDK in a venv
+of its own. Bench core is stdlib-only and imports none of it, and the
+architecture test holds the package to importing no core module. The
+board starts it while an enabled service exists, re-adopts it after a
+restart only when `/proc` shows it is bench's own, and leaves it running
+across a board restart so running agents keep their access.
+
+An agent's MCP session ends at the gateway, and the gateway opens its own
+upstream. So:
+
+- **The agent never holds a service's credential.** It holds a per-run
+  token (`BENCH_MCP_TOKEN`), which the gateway checks against a grant file
+  the board wrote at launch and deletes when the run ends; a grant also
+  expires after `BOARD_MCP_GRANT_HOURS`, and the board sweeps grants of
+  runs that are gone.
+- **Only granted tools exist.** `tools/list` is the upstream list
+  intersected with the grant and with the approved definitions; a call to
+  anything else is refused (`not-granted`) and recorded.
+- **A changed definition is withheld** (`tool-changed`) until a person
+  reviews it again — a description that starts asking for secrets is a
+  different tool. An agent's own listing is always made live; a call is
+  checked against the run's last listing when it is under 30 seconds old,
+  and against a fresh one otherwise, or when the two disagree.
+- **Only a name a harness can call is approved.** A tool whose name has
+  characters other than letters, digits, `_` and `-`, or whose
+  `mcp__<service>__<tool>` would exceed 64 characters, is listed with why
+  and cannot be ticked.
+- **A result over the limit is cut, not refused**: its text up to
+  1 MiB, then a line saying so (recorded as `truncated`). A tool whose
+  answer must be structured is told to the run as an error, since a cut
+  structured answer means nothing.
+- **Upstream-to-agent requests** (sampling, elicitation, roots) are never
+  forwarded.
+- **Every call is recorded** in `manager/local/state/mcp/calls/<run>.jsonl`:
+  outcome, duration, size, and the arguments as a digest plus a scrubbed,
+  clipped preview.
+- Wrong or revoked token: 401. A service not in the grant: 403. A `Host`
+  that is not loopback: 421.
+
+**One upstream session per run and service.** A run's calls to a service
+reuse one upstream session — for a stdio service, one process — keyed by
+the run's grant, the service and the service's configuration, so nothing
+passes between runs. It closes when the grant is revoked or expires (the
+run ended), after `BOARD_MCP_IDLE` seconds unused (300), when the
+service's configuration changes, and when the gateway stops; at most 8 per
+run and 64 in all, the oldest idle closed first, and a request past both
+served one-shot. The OAuth provider re-reads the stored token before each
+request when a renewal replaced it, so renewals reach open sessions. A
+reused session that fails a tool listing is reopened once; a call that
+failed is never sent twice. `/control/status` reports open sessions.
+
+**Drift and reachability are reported, not hidden.** Whenever the gateway
+lists a service's tools (for a run, or for **Inspect tools**) it compares
+them with the definitions the operator approved (the registry hands it
+their hashes as `approved`), and remembers the approved tools that changed
+or vanished (`drift`), and whether the last attempt to reach the service
+failed (`lastError`, scrubbed) or worked (`lastOk`). A re-approval clears
+the drift at the next reading of the configuration.
+
+**Tokens and renewal.** OAuth tokens, client registrations and API keys
+are stored in the OS keystore through `keyring`. Where there is none (a
+headless Linux machine usually has no Secret Service), adding a
+credentialed service is refused by name unless the operator opts in to
+`BOARD_MCP_TOKEN_STORE=encrypted-file`: one 0600 file, Fernet-encrypted
+under a scrypt-derived key from a passphrase given to the gateway
+(`BENCH_MCP_PASSPHRASE`, or **Unlock** in Settings after each start). It
+keeps tokens out of backups and copies, not away from the same user's
+processes, and Settings says so. Plaintext is never a fallback. The
+gateway renews every token before it expires (80 % of its lifetime, or
+five minutes before, whichever is sooner), authenticating the client the
+way it was registered (HTTP Basic, the form, or none), and stores a
+rotated refresh token. When a service refuses a token anyway (401), the
+gateway refreshes once and sends the listing or the call once more — a
+refused call did not run. A token with no stated lifetime is used until
+the service refuses it, then renewed the same way. A refresh the server
+refuses outright (`invalid_grant`, `invalid_client`) leaves the service
+`sign-in needed`; any other failure is retried with backoff and said as
+*signed in; renewal failing* while the token is still within its lifetime.
+
+**Where a sign-in returns, and the gateway's port.** A redirect URI is
+registered with a provider, so it never follows the address a page happens
+to be opened at. `BOARD_MCP_REDIRECT_BASE` unset means the board on
+loopback: finish the sign-in in a browser on this machine. Set it to one
+https origin (a proxy or tailnet name, also listed in
+`BOARD_ALLOWED_ORIGINS`) to finish it elsewhere; a value that is not https
+or loopback, or not allowed, is named in Settings and the loopback default
+is used. If `BOARD_MCP_PORT` is held by something that is not this board's
+gateway — another bench, say — the gateway takes the next free port and
+writes it to `manager/local/.env`.
+
+**The runtime** is installed only by an armed **Install gateway runtime**
+(or `board.py --mcp-install`), from the hash-pinned
+`mcpgateway/requirements.lock`, into `manager/local/state/mcp/runtime/`. A
+runtime built from another lock is out of date and is not started.
+
+### What a run is given
+
+At launch (`agents._profiled` → `mcpservice.attach`), the services the
+run's role may see are read from the registry, and each one usable now —
+the gateway running, the service signed in or its key stored — is frozen
+into the run's manifest (`mcp`: names, tools, definition hashes, and what
+was left out and why). Visibility never refuses a launch: a service that
+cannot be used now is left out with a note. `agents.launch` hands the
+adapter `AGENT_MCP` (the gateway endpoints and tool names) and the run's
+token; `agents.finish` revokes it.
+
+**One common prompt block.** Every agent given a service is told, in its
+prompt, which services and tools it may use, each service's description
+and usage, and each tool as the run calls it — the same block whatever
+the harness (`mcppolicy.prompt_block`, the `{mcp}` placeholder in every
+launch template, offered and required by none; an older local override
+gets it at the end of `{context}`). The operator's words are trusted; a
+service's own tool descriptions are clipped, scrubbed and framed as
+data. With nothing granted the block is empty and the prompt is byte for
+byte what it was.
+
+**The only harness-specific part** is a few lines in each adapter that
+point its CLI at the granted gateway endpoints:
+
+- **claude** — always `--strict-mcp-config`; `--mcp-config` names only the
+  gateway endpoints, its `Authorization` header referencing
+  `${BENCH_MCP_TOKEN}` (expanded by Claude Code, so the token is in no argv
+  and no file); one allow rule `mcp__<service>__<tool>` per granted tool.
+  `mcp-isolation` and `mcp-gateway` enforced.
+- **opencode** — one `remote` server per granted endpoint in the run's own
+  config file (0600, removed at exit). `mcp-gateway` enforced;
+  `mcp-isolation` unsupported, said with its reason — and so **an opencode
+  run is given no service**: it would receive the operator's own MCP
+  servers beside bench's. The launch check says so, and the adapter's
+  rendering stays tested for the day it can be isolated.
+
+A grant naming anything but bench's loopback endpoint for that service
+refuses the launch (exit 65) rather than being rendered more broadly.
+
+**Records** (all machine-local, under `manager/local/`): `mcp.json` (the
+registry, no secret), `state/mcp/gateway.json` (what the gateway is told),
+`state/mcp/grants/` and `state/mcp/runs/` (per-run grants), `state/mcp/calls/`
+(the audit), `state/mcp/history.jsonl` (registry changes, names only),
+`state/mcp/runtime/` and `state/mcp/gateway.log`.
+
+### Where a run's MCP access is shown
+
+- **The launch check (⚿)** names the services a launch of that purpose
+  would be given — the role, each service and its tools by the name the
+  run calls them, and each left out with why (sign-in needed, a secret not
+  stored, the gateway not running, a harness that cannot be handed them).
+  It reads the registry and the gateway's cached status and issues nothing.
+- **Focus** shows the same frozen in the run's manifest, and **MCP calls**:
+  the gateway's audit of what the run called (time, service, tool, outcome
+  or refusal code, duration, size), the scrubbed argument previews one
+  fold further. A run that was granted services and called nothing says so.
+- **Settings → MCP services** marks a row **Tools changed — withheld until
+  reviewed** with **Review tools** (which opens the service with its live
+  tools beside the approved ones), and **Unreachable** with the reason.
+- **The Activity inbox** raises one item per service (`mcp:<name>`, *Needs
+  you in Settings*) when an enabled OAuth service needs sign-in again or
+  its renewal failed, or its tools changed; each new failure or drift is a
+  new transition, unread again. A gateway that cannot be read hides no
+  item it already shows.
+- **The Configuration check** has an *MCP services* area: the registry,
+  the runtime, the gateway, the token store and each enabled service's
+  usability — static, read from files and the cached status, starting and
+  asking nothing. Its conformance stage proves, per adapter, that a fixture
+  grant renders as bench's loopback gateway endpoint only, one allow rule
+  per granted tool, a grant naming anything else refused (exit 65), and
+  whether the harness is held to it — *deferred*, never *passed*, for
+  opencode.
+- **`stop.sh`** refuses while a live, unexpired run holds a gateway grant
+  (read from `manager/local/state/mcp/runs/`), as it refuses while agents
+  run; `--force` stops the board and leaves the gateway serving them.
+
+**Tested.** `tests/test_mcp_policy.py` (registry, roles, stdio validation,
+the manifest, grants, the launch and Focus readings, the inbox item, the
+Configuration check's rows and conformance, stop.sh, a pre-registered
+client's fields (never its secret), the redirect base, the gateway's port
+hop, callable tool names and the isolation gate — stdlib),
+`tests/test_card_inputs.py` (`MCPRequirement`: every reason a card's
+`mcp` requirement is not met, move against launch, the frozen grant held
+at launch), `tests/test_adapter_mcp_isolation.py` (both adapters'
+rendering and refusals), `tests/test_mcp_gateway_static.py` (grants,
+audit, the lock), and `tests/test_mcp_gateway.py`, which runs the real
+gateway against fixture services (`tests/fixtures/mcp/servers.py`: OAuth
+authorization servers with dynamic registration, a pre-registered
+confidential client using HTTP Basic, and the 2025-03-26 legacy layout;
+an API key; SSE; drift; a redirect; and a stdio program) when a runtime is
+present (`BENCH_MCP_TEST_PYTHON`): discovery, sign-in with PKCE, renewal,
+a token refused and refreshed once, a token with no lifetime, a declined
+sign-in that keeps the old tokens, a scope step-up asked for next time, an
+agent's call never registering a client, granted and refused calls, a
+result cut to the limit, drift and reachability reported, revocation, one
+session per run (reused, never shared, closed on revocation and when
+idle, a renewed token reaching it, a broken one reopened), the stdio
+program's environment and process, the API-key path and both token
+stores. `verify/browser_cases/case_mcp_services.py` drives the screen —
+both kinds of **+ Add**, the editable connection choices and a
+pre-registered client's fields, sign-in through a blocked tab's link, a
+declined sign-in, Writes by default, drift, the launch check, a card's MCP
+requirement reading Available then Blocked, 390px in both themes. `develop/mcp-probe.py --approve-real-agent` launches the installed
+Claude CLI once through the adapter with a Reviewer's grant and reads the
+verdict off the gateway's audit (it is billable and nothing runs it by
+itself). Whether a real model uses the tools well is not something any of
+these show.
 
 ## Drives
 
@@ -5001,10 +5363,11 @@ own template is never rewritten.
 Tools bench can verify against the run that would start, and nothing
 else: `check <name>` (a named check that run may ask for), `command
 <prefix>` (one of its command grants), `capability <word>` (declared by
-its harness), `image-reading` and `pdf-reading`. A required tool the run
-is not granted reads Blocked and names the configuration that would
-grant it. **Nothing is granted, installed or widened because a card
-asks.**
+its harness), `image-reading`, `pdf-reading` and `mcp <service>[/<tool>]`
+(an MCP service, or one tool of it, the run is granted through bench's
+gateway — see "MCP services"). A required tool the run is not granted
+reads Blocked and names the configuration that would grant it. **Nothing
+is granted, installed or widened because a card asks.**
 
 **Discovery proposes; a person classifies.** Every Markdown link, image
 and bare address in the brief's prose is found — never one inside a code
@@ -7901,7 +8264,7 @@ so a route cannot skip it by forgetting to ask:
 | --- | --- | --- |
 | `read` | every GET | nothing; reading changes nothing |
 | `browser-mutation` | every person-operated POST | a JSON object body within a size cap; `Sec-Fetch-Site` same-origin or none when sent; an `Origin`, when sent, that is this board on the port it actually serves or exactly one of `BOARD_ALLOWED_ORIGINS`; `Origin: null` refused; and no run named by a request that says it is a browser's |
-| `policy-mutation` | the 37 routes that change or exercise policy, or run the project's programs | `browser-mutation` plus `X-Bench-Settings: 1` |
+| `policy-mutation` | the 47 routes that change or exercise policy, or run the project's programs | `browser-mutation` plus `X-Bench-Settings: 1` |
 | `run-authenticated` | `/api/progress`, `/api/verify/details` | the same door, then the run's own token |
 | `event-ingest` | `/api/events` | the same door; a run the event names is proved by that run's token (next section) |
 

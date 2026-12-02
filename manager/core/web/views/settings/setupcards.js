@@ -7,6 +7,7 @@ import { settingsAccess } from './access.js';
 import { settingsAgents, settingsDiagnostics } from './agents.js';
 import { settingsVerification } from './checks.js';
 import { settingsInstallation } from './installation.js';
+import { settingsMcp } from './mcp.js';
 import { settingsOverview, sref } from './overview.js';
 import { SETTINGS_HEADERS, field, settingsPolicy } from './policy.js';
 import { wirePreview } from './preview.js';
@@ -393,6 +394,7 @@ function settingsSection(key, page) {
   if (key === 'acceptance') return settingsAcceptance(page);
   if (key === 'access') return settingsAccess(page);
   if (key === 'agents') return settingsAgents(page);
+  if (key === 'mcp') return settingsMcp();
   if (key === 'diagnostics') return settingsDiagnostics(page);
   if (key === 'installation') return settingsInstallation(page);
   if (key === 'policy') return settingsPolicy(page);
