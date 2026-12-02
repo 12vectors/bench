@@ -105,7 +105,8 @@ class EveryRouteRendersInTheArticleLayout(BuiltSite):
                       "/concepts/pull-requests/",
                       "/concepts/team-mode/",
                       "/concepts/three-layer-law/",
-                      "/concepts/adapters/"):
+                      "/concepts/adapters/",
+                      "/guides/mcp-services/"):
             self.assertIn(route, routes)
             self.assertTrue(BUILDER.target_for(self.out, route).is_file(),
                             f"{route} produced no page")

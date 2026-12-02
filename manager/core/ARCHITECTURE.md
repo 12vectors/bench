@@ -250,8 +250,12 @@ and `reviews`: a card's required information — the `## Inputs and
 required tools` contract in its brief, the references the brief names,
 whether the run that would start can use each of them, the bounded check
 that retrieves a remote one, and what a launch is given. It imports
-`config`, `profiles`, `records`, `redact`, `state` and `taskfiles`, and
-nothing above them: `agents` asks it before a launch and adds its inputs
+`config`, `mcppolicy`, `profiles`, `records`, `redact`, `state` and
+`taskfiles`, and nothing above them. A card's `mcp` tool needs what a
+launch would be granted, which `mcpservice` (L15) answers: `board.wire`
+hands `mcpservice.plan` down as `inputs.MCP_PLAN`, the precedent
+`doctor.INSPECT_HOOKS` set, and an unwired `inputs` reads the requirement
+blocked rather than guessing. `agents` asks it before a launch and adds its inputs
 to the manifest before the pin, `routes` asks it before a move into
 in-progress and for the Inputs tab. The policy lives here and not in
 `taskfiles.move_task`, which stays a primitive.

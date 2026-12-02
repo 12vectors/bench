@@ -419,6 +419,17 @@
       "lede": "The adapter is the layer that knows a coding agent. It launches one headless job, and translates that vendor's events into the board's own schema — which is what keeps every other line of core free of any particular agent.",
       "source": "AGENTS.md",
       "from": "## Agent adapters",
+      "to": "## MCP services: registry, gateway and the prompt manifest"
+    },
+    {
+      "path": "/guides/mcp-services/",
+      "title": "MCP services",
+      "layout": "article",
+      "section": "Guides",
+      "description": "Give agents MCP services under bench's rules: discovered, signed in once, held by a gateway on loopback, approved tool by tool and role by role, recorded — and required by a card when its work needs one.",
+      "lede": "How to add a service and sign in to it, what the gateway holds and refuses, what a run is given and where that is shown, how a card can require a service, and what is not supported.",
+      "source": "AGENTS.md",
+      "from": "## MCP services: registry, gateway and the prompt manifest",
       "to": "## Drives"
     },
     {

@@ -306,7 +306,11 @@ An adapter that cannot do this lists `mcp-isolation` under `unsupported`
 with the reason. opencode does: `OPENCODE_CONFIG` merges with the
 operator's global and project config, and no way to switch off servers it
 cannot name has been verified, so the doctor and Settings say a run there
-may still reach the operator's own MCP servers.
+may still reach the operator's own MCP servers — and bench grants such a
+run **no** gateway service (`mcpservice.plan` requires `mcp-isolation`
+enforced as well as `mcp-gateway`), so nothing of bench's is handed out
+beside servers bench cannot see. The launch check names the reason.
+Its rendering of a grant stays tested for the day it can be isolated.
 
 ### What an adapter has nothing to do with: verification
 

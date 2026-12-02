@@ -161,7 +161,9 @@ gitproc / records / redact / brainchange < config < githost / assets / agreement
   a launch adds to its manifest before the pin. One resolver for the
   Inputs tab, the move into in-progress and every implementation launch;
   reading it fetches nothing (see "Required information: inputs and
-  tools")
+  tools"). A card's `mcp` tool is read against `mcpservice.plan`, handed
+  over as `inputs.MCP_PLAN` by `board.wire`, and against the registry
+  (`mcppolicy`)
 - `basechoice.py` — choosing a card's work base (task 150): the
   application base, or a declared dependency's committed work in Review.
   `assess` reads local refs and parsed cards only; `decide` writes the
@@ -281,8 +283,9 @@ gitproc / records / redact / brainchange < config < githost / assets / agreement
   `manager/local/mcp.json` (no secret in it), its validation, the roles
   that map bench's agent purposes onto services (`ROLES`), what a run of
   an intent may see (`visible`), what the gateway is told
-  (`gateway_config`), and the one prompt manifest every agent is given
-  (`prompt_block`). Imports `config`, `records` and `redact` (see "MCP
+  (`gateway_config`), the one prompt manifest every agent is given
+  (`prompt_block`), and which tool names an agent's harness can call
+  (`tool_unusable`). Imports `config`, `records` and `redact` (see "MCP
   services: registry, gateway and the prompt manifest")
 - `movements.py` — who last moved a card, and whether that makes it this
   board's to orchestrate (task 138, D1): each move's provenance read back
@@ -327,9 +330,13 @@ gitproc / records / redact / brainchange < config < githost / assets / agreement
   lock in `mcpgateway/requirements.lock`), its process (started,
   re-adopted only when provably bench's own, stopped), its control API,
   and each run's grant — issued at launch as `AGENT_MCP` plus a run
-  token, revoked when the run ends, expired and swept otherwise; a run's
-  MCP calls read back for Focus, and the Configuration check's static MCP
-  rows (handed to `doctor` by `board.wire`)
+  token, revoked when the run ends, expired and swept otherwise; what a
+  run of an intent would be granted (`plan`, the one reading a launch
+  freezes and a card's `mcp` requirement is checked against); where an
+  OAuth sign-in returns (`redirect_base`) and the gateway's port, moved
+  and written down when something else holds it; a run's MCP calls read
+  back for Focus, and the Configuration check's static MCP rows (handed to
+  `doctor` by `board.wire`)
 - `events.py` — ingests NORMALIZED events (the adapter contract), session registry
 - `drive.py` — runs the project driver, tracks the one live drive; owns
   scrubbing a drive's log (`scrub`), and calls what composition
@@ -554,9 +561,10 @@ gitproc / records / redact / brainchange < config < githost / assets / agreement
   module at the top and loads the selected hosting provider before it
   serves, so a running board executes the code that was on disk when it
   started, and `wire` is the one place a lower module is told about a
-  higher one (`drive.on_ended` ← `previews.record_last`, and the
+  higher one (`drive.on_ended` ← `previews.record_last`, the
   Configuration check's MCP rows: `doctor.INSPECT_HOOKS` ←
-  `mcpservice.doctor_findings`)
+  `mcpservice.doctor_findings`, and a card's MCP requirement:
+  `inputs.MCP_PLAN` ← `mcpservice.plan`)
 
 ## Agent adapters
 
@@ -899,20 +907,31 @@ registry, no secret), `state/mcp/gateway.json` (what the gateway is told),
 
 **Tested.** `tests/test_mcp_policy.py` (registry, roles, stdio validation,
 the manifest, grants, the launch and Focus readings, the inbox item, the
-Configuration check's rows and conformance, stop.sh — stdlib),
-`tests/test_adapter_mcp_isolation.py` (both adapters' rendering and
-refusals), `tests/test_mcp_gateway_static.py` (grants, audit, the lock),
-and `tests/test_mcp_gateway.py`, which runs the real gateway against
-fixture services (`tests/fixtures/mcp/servers.py`: an OAuth authorization
-server, an API key, drift, and a stdio program) when a runtime is present
-(`BENCH_MCP_TEST_PYTHON`): discovery, sign-in with DCR and PKCE, renewal,
-granted and refused calls, drift and reachability reported, revocation,
-one session per run (reused, never shared, closed on revocation and when
+Configuration check's rows and conformance, stop.sh, a pre-registered
+client's fields (never its secret), the redirect base, the gateway's port
+hop, callable tool names and the isolation gate — stdlib),
+`tests/test_card_inputs.py` (`MCPRequirement`: every reason a card's
+`mcp` requirement is not met, move against launch, the frozen grant held
+at launch), `tests/test_adapter_mcp_isolation.py` (both adapters'
+rendering and refusals), `tests/test_mcp_gateway_static.py` (grants,
+audit, the lock), and `tests/test_mcp_gateway.py`, which runs the real
+gateway against fixture services (`tests/fixtures/mcp/servers.py`: OAuth
+authorization servers with dynamic registration, a pre-registered
+confidential client using HTTP Basic, and the 2025-03-26 legacy layout;
+an API key; SSE; drift; a redirect; and a stdio program) when a runtime is
+present (`BENCH_MCP_TEST_PYTHON`): discovery, sign-in with PKCE, renewal,
+a token refused and refreshed once, a token with no lifetime, a declined
+sign-in that keeps the old tokens, a scope step-up asked for next time, an
+agent's call never registering a client, granted and refused calls, a
+result cut to the limit, drift and reachability reported, revocation, one
+session per run (reused, never shared, closed on revocation and when
 idle, a renewed token reaching it, a broken one reopened), the stdio
 program's environment and process, the API-key path and both token
 stores. `verify/browser_cases/case_mcp_services.py` drives the screen —
-both kinds of **+ Add**, sign-in, drift, the launch check, 390px in both
-themes. `develop/mcp-probe.py --approve-real-agent` launches the installed
+both kinds of **+ Add**, the editable connection choices and a
+pre-registered client's fields, sign-in through a blocked tab's link, a
+declined sign-in, Writes by default, drift, the launch check, a card's MCP
+requirement reading Available then Blocked, 390px in both themes. `develop/mcp-probe.py --approve-real-agent` launches the installed
 Claude CLI once through the adapter with a Reviewer's grant and reads the
 verdict off the gateway's audit (it is billable and nothing runs it by
 itself). Whether a real model uses the tools well is not something any of
