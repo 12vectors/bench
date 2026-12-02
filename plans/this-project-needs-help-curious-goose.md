@@ -12,6 +12,22 @@ tokens are not renewed the way AGENTS.md says. This round fixes those before
 adding a requirement that would depend on them. The parts are in priority
 order, and each part is one commit.
 
+## Status (2026-12-02)
+
+Built and tested; committed as Parts 1+2 (one commit — the form and the
+gateway changes are intertwined), 3 and 4. Gateway scenarios run for real
+against fixture services: a pre-registered confidential client with HTTP
+Basic, a legacy server, a redirect, SSE, a refused token refreshed once, a
+token with no lifetime, a declined sign-in, a scope step-up, a cut result,
+calls against the last listing. The browser case covers the editable form,
+the blocked-tab link, a declined sign-in and a card's MCP requirement. The
+real-agent probe passed again on haiku after the gateway changes.
+
+Deviations from the text below: a move into In Progress keeps the Blocked
+reading for this moment's reasons but is not refused for them (rather than
+reading "unchecked"); the SDK's scope chooser is wrapped (the override had
+to reach registration, which comes before authorization).
+
 ## Part 1 — signing in to real services (the review's items 1, 2, 4, 5, 6, 9)
 
 **Clients registered ahead of time, as GitHub, Google, Slack and Atlassian
