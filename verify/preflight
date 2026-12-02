@@ -4,8 +4,10 @@ required preparation step.
 
     verify/preflight docs [--python <interpreter>]   # markdown-it importable
     verify/preflight backend [--python <interpreter>] [--node <node>] [--tool lsof]
+                             [--mcp-runtime <python>]
                                                      # node runs, lsof on PATH,
-                                                     # markdown-it importable
+                                                     # markdown-it importable, the
+                                                     # MCP gateway runtime built
     verify/preflight browser                         # a Chromium starts, sandboxed
     verify/preflight browser --probe                 # ...and loads and drives the
                                                      # disposable board (task 164)
@@ -72,8 +74,10 @@ def body(run: bv.Run) -> str:
                 f"verify/backend refuses a skip. Install it, or put it on the PATH "
                 f"bench runs checks with")
         bv.probe_module(run, run.args.require_module)
+        gateway = probe_gateway_runtime(run)
         return (f"{node} {version}; {', '.join(tools)} on PATH; "
-                f"{run.args.python} imports {run.args.require_module}")
+                f"{run.args.python} imports {run.args.require_module}; "
+                f"{gateway} imports {run.args.mcp_module}")
     if run.args.probe:
         return probe(run)
     if bv.browser_mode() == "remote-playwright":
@@ -102,6 +106,36 @@ def body(run: bv.Run) -> str:
         browser.close()
     run.record["browser"]["version"] = version
     return f"{version} started with its sandbox and answered over CDP"
+
+
+def probe_gateway_runtime(run: bv.Run) -> str:
+    """The MCP gateway tests (tests/test_mcp_gateway.py) run the real
+    gateway under its own runtime and skip without one. verify/backend
+    removes BENCH_* from the suite's environment, so the runtime they find
+    there is the one built in the candidate, where `board.py --mcp-install`
+    puts it; that is the one asked about, unless --mcp-runtime names
+    another."""
+    default = run.root / "manager" / "local" / "state" / "mcp" / "runtime" / "bin" / "python"
+    python = Path(run.args.mcp_runtime) if run.args.mcp_runtime else default
+    ok, why = python.is_file(), "it is not there"
+    if ok:
+        try:
+            r = subprocess.run([str(python), "-I", "-c", f"import {run.args.mcp_module}"],
+                               env=run.env, capture_output=True, text=True,
+                               timeout=60, cwd=str(run.work))
+            ok, why = r.returncode == 0, r.stderr.strip()[-300:]
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            ok, why = False, str(exc)
+    run.record["mcpRuntime"] = {"python": str(python), "module": run.args.mcp_module,
+                                "importable": ok}
+    if not ok:
+        raise bv.SetupError(
+            f"no MCP gateway runtime at {python} that imports {run.args.mcp_module} "
+            f"({why}): the gateway tests would skip, and verify/backend refuses a "
+            f"skip. Build it in the candidate with `python3 manager/core/board.py "
+            f"--mcp-install` (downloads the pinned lock from PyPI), or pass "
+            f"--mcp-runtime <python>")
+    return str(python)
 
 
 def probe(run: bv.Run) -> str:
@@ -178,6 +212,13 @@ if __name__ == "__main__":
                             help="backend only: a program the suite needs on the "
                                  "check's PATH (repeatable; default: lsof, which "
                                  "the stop.sh tests use and skip without)")
+    run.parser.add_argument("--mcp-runtime", metavar="PYTHON",
+                            help="backend only: the MCP gateway runtime's python "
+                                 "(default: the one --mcp-install builds in the "
+                                 "candidate, manager/local/state/mcp/runtime)")
+    run.parser.add_argument("--mcp-module", default="mcp",
+                            help="backend only: the module that runtime must import "
+                                 "(default mcp)")
     run.parser.add_argument("--probe", action="store_true",
                             help="browser only: also load the disposable board and "
                                  "switch a view by a click (a health probe, not "

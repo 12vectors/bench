@@ -84,7 +84,8 @@ def _wait(port: int, seconds: float = 20) -> None:
     raise RuntimeError(f"nothing listened on {port}")
 
 
-@unittest.skipUnless(PYTHON, "no gateway runtime (set BENCH_MCP_TEST_PYTHON)")
+@unittest.skipUnless(PYTHON, "no gateway runtime (python3 manager/core/board.py --mcp-install, "
+                     "or set BENCH_MCP_TEST_PYTHON)")
 class Gateway(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
