@@ -515,7 +515,7 @@ function signInTab() {
   let tab = null;
   try { tab = window.open('', '_blank'); } catch (e) { tab = null; }
   if (tab) {
-    try { tab.opener = null; tab.document.title = 'Signing in…'; } catch (e) { /* cross-origin later */ }
+    try { tab.opener = null; } catch (e) { /* cross-origin later */ }
   }
   return tab;
 }
