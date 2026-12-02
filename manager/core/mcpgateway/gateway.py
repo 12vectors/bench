@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Run bench's MCP gateway. Started and supervised by the board
 (mcpservice.py); runnable by hand for diagnosis:
 
