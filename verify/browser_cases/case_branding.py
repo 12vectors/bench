@@ -13,7 +13,12 @@ and the route. This case shows what only a browser can:
    derived colour; the semantic state tokens (running, settled, attention,
    alarm) stay Bench's. Every request stays on the board.
 3. **Keyboard focus** on the logo's link is drawn in the brand focus
-   colour, and the person's own theme choice switches the logo.
+   colour, and the person's own theme choice switches the logo. A primary
+   button under the pointer takes the derived hover colour, selected text
+   the brand's selection colour, while an armed confirmation and a busy
+   control keep Bench's alarm and accent; Settings' state words and its
+   busy button stay Bench's too. Brain, Orchestrator and a dialog wear
+   the same branded header.
 4. **A logo that fails** is replaced by the organization's name.
 5. **Settings → Appearance** shows the source, the repository reading and
    a Daylight and Night preview, and opening it writes nothing.
@@ -177,6 +182,119 @@ class Branded(unittest.TestCase):
                          self.reading["palette"]["light"]["focus"])
         self.assertTrue(outline)
         shot("branding-focus-day")
+
+    # controls in each state, drawn by the page's own stylesheet in a fixed
+    # strip on top of the real page, so a person's pointer can reach them
+    STRIP = ("(() => { document.getElementById('bstrip')?.remove();"
+             " const d = document.createElement('div'); d.id = 'bstrip';"
+             " d.style.cssText = 'position:fixed;left:8px;top:120px;z-index:99999;"
+             "display:flex;gap:12px;padding:12px;background:var(--surface)';"
+             " d.innerHTML = '<button class=\"o-btn primary\" id=\"bs-primary\">Primary</button>"
+             "<button class=\"b-btn b-primary\" id=\"bs-bprimary\">Brain primary</button>"
+             "<button class=\"o-btn primary armed\" id=\"bs-armed\">Confirm</button>"
+             "<button class=\"o-btn primary busy\" id=\"bs-busy\">Working</button>"
+             "<button class=\"b-btn b-primary busy\" id=\"bs-bbusy\">Working</button>"
+             "<p id=\"bs-text\">Selected words</p>';"
+             " document.body.appendChild(d); return true; })()")
+
+    def style(self, b, sel, prop):
+        return b.eval(f"getComputedStyle(document.querySelector('{sel}'))"
+                      f".getPropertyValue('{prop}')")
+
+    def test_hover_selection_armed_and_busy_under_branding(self):
+        for dark in (False, True):
+            mode = "dark" if dark else "light"
+            with self.subTest(mode=mode):
+                b = self.load(1440, dark)
+                p = self.reading["palette"][mode]
+                b.eval(self.STRIP)
+                self.assertEqual(self.style(b, "#bs-primary", "background-color"),
+                                 rgb(p["action"]))
+                # hover: the derived, contrast-checked hover colour
+                b.hover("#bs-primary")
+                b.wait(f"getComputedStyle(document.querySelector('#bs-primary'))"
+                       f".backgroundColor === '{rgb(p['hover'])}'", 3)
+                self.assertEqual(self.style(b, "#bs-primary", "background-color"),
+                                 rgb(p["hover"]))
+                b.hover("#bs-bprimary")
+                b.wait(f"getComputedStyle(document.querySelector('#bs-bprimary'))"
+                       f".backgroundColor === '{rgb(p['hover'])}'", 3)
+                self.assertEqual(self.style(b, "#bs-bprimary", "background-color"),
+                                 rgb(p["hover"]))
+                shot(f"branding-hover-{'night' if dark else 'day'}")
+                # armed (a protected confirmation) and busy keep Bench's state
+                # colours under the pointer, whatever the brand
+                b.hover("#bs-armed")
+                self.assertEqual(self.style(b, "#bs-armed", "color"),
+                                 rgb(SEMANTIC[mode]["--alarm"]))
+                for sel in ("#bs-busy", "#bs-bbusy"):
+                    b.hover(sel)
+                    self.assertEqual(self.style(b, sel, "color"),
+                                     rgb(SEMANTIC[mode]["--accent"]), sel)
+                # selection: select real text and read the highlight
+                b.eval("(() => { const r = document.createRange();"
+                       " r.selectNodeContents(document.querySelector('#bs-text'));"
+                       " const s = getSelection(); s.removeAllRanges(); s.addRange(r);"
+                       " return true; })()")
+                sel_bg = b.eval("getComputedStyle(document.querySelector('#bs-text'),"
+                                " '::selection').backgroundColor")
+                self.assertEqual(b.eval("getComputedStyle(document.documentElement)"
+                                        ".getPropertyValue('--select-bg').trim()"),
+                                 p["selection"])
+                # an engine that reads a highlight pseudo's style answers the
+                # colour itself; one that does not answers nothing to compare
+                if sel_bg not in ("", "rgba(0, 0, 0, 0)"):
+                    self.assertEqual(sel_bg, rgb(p["selection"]))
+                shot(f"branding-armed-busy-selection-{'night' if dark else 'day'}")
+                b.eval("getSelection().removeAllRanges(); "
+                       "document.getElementById('bstrip').remove(); true")
+
+    def test_settings_state_words_and_busy_stay_benchs(self):
+        """A Settings state word and a busy Settings button read Bench's own
+        state colour, never the brand's — a red brand must not draw
+        'configured' beside the alarm."""
+        for dark in (False, True):
+            mode = "dark" if dark else "light"
+            with self.subTest(mode=mode):
+                b = self.load(1440, dark, "/settings")
+                if not b.wait("!!document.querySelector('#sbody')", 15):
+                    raise bv.CheckFailed("Settings never drew")
+                b.eval("(() => { const d = document.createElement('div'); d.id = 'sstrip';"
+                       " d.innerHTML = '<span class=\"sw configured\" id=\"ss-c\">configured</span>"
+                       "<span class=\"sw configured-untested\" id=\"ss-u\">configured</span>"
+                       "<button class=\"sb busy\" id=\"ss-b\">Working</button>"
+                       "<button class=\"sb primary\" id=\"ss-p\">Apply</button>';"
+                       " document.querySelector('#view-settings').appendChild(d);"
+                       " return true; })()")
+                state = b.eval("getComputedStyle(document.querySelector('#view-settings'))"
+                               ".getPropertyValue('--s-state').trim()")
+                expect = rgb("#0b6a78") if not dark else rgb(SEMANTIC["dark"]["--accent"])
+                for sel in ("#ss-c", "#ss-u", "#ss-b"):
+                    self.assertEqual(self.style(b, sel, "color"), expect,
+                                     f"{sel} took the brand colour (--s-state {state})")
+                self.assertEqual(self.style(b, "#ss-p", "background-color"),
+                                 rgb(self.reading["palette"][mode]["action"]))
+                b.eval("document.getElementById('sstrip').remove(); true")
+
+    def test_brain_orchestrator_and_a_dialog_wear_the_same_identity(self):
+        b = None
+        for path in ("/brain", "/orchestrator"):
+            b = self.load(1440, False, path)
+            h = self.header(b)
+            self.assertEqual(h["count"], 1, f"{path}: {h}")
+            self.assertEqual(h["tokens"]["action"], self.reading["palette"]["light"]["action"])
+            self.assertEqual(h["tokens"]["accent"], SEMANTIC["light"]["--accent"])
+            self.assertLessEqual(h["scroll"][0], h["scroll"][1] + 1, f"{path} overflows")
+            self.assertEqual(h["offsite"], [], f"{path}: a request left the board")
+            shot(f"branding{path.replace('/', '-')}-day")
+        b.eval("document.querySelector('#doctorchip').focus(); true")
+        b.key("Enter")
+        if not b.wait("document.querySelector('#sheetwrap')?.classList.contains('open')", 15):
+            raise bv.CheckFailed("the configuration check dialog never opened")
+        self.assertEqual(self.header(b)["count"], 1, "the dialog lost the branded header")
+        shot("branding-dialog-day")
+        b.key("Escape")
+        b.wait("!document.querySelector('#sheetwrap').classList.contains('open')", 5)
 
     def test_a_failed_logo_shows_the_name(self):
         b = self.load(1440, False)
