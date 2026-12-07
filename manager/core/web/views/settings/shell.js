@@ -45,6 +45,8 @@ const SETTINGS_SECTIONS = [
    'Inspect the configuration without running anything, or run the execution diagnostics deliberately.'],
   ['installation', 'Installation', 'Inspect',
    'Where this board lives, how it is wired, and where each setting comes from.'],
+  ['appearance', 'Appearance', 'Inspect',
+   'Organization branding: the logo and colour this board shows, who owns them, and a preview.'],
   ['policy', 'Advanced policy', 'Advanced',
    'The whole execution policy document, field by field and as JSON.'],
 ];

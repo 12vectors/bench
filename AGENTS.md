@@ -61,7 +61,7 @@ private name of another, and `board.py` imports every core module at
 startup:
 
 ```
-gitproc / records / redact / brainchange < config < githost / assets / agreements / operations / decisiontrace < state / reports / templates / gitrepo / verifierreport / workbase < taskfiles < plans / profiles / execowner / movements / decisions / brain < gatepolicy / reviews / inputs / basechoice / handbook / adoption / braincomments < evidence / resultidentity / artifacts / seedsources < staleness < verify < progress / checkload < acceptance / callers < gates / brainreviews < required / orchestrator < doctor < commands / drive / events / sync < changes / brainwrite / reportfiling / integration < completion < stacks < delivery / stackactions / results / cycletime < agentsettings < settings < setupbase / appinspect < agents / previews / readiness < setuptasks < setupguide < phases < phasescope / archiveall < refine / reasoning / coordinate / braindraft < recovery / brainreconcile / brainthreads < scheduler < ask / attention < routes / watch < httpd < board
+gitproc / records / redact / brainchange < config < githost / assets / branding / agreements / operations / decisiontrace < state / reports / templates / gitrepo / verifierreport / workbase < taskfiles < plans / profiles / execowner / movements / decisions / brain < gatepolicy / reviews / inputs / basechoice / handbook / adoption / braincomments < evidence / resultidentity / artifacts / seedsources < staleness < verify < progress / checkload < acceptance / callers < gates / brainreviews < required / orchestrator < doctor < commands / drive / events / sync < changes / brainwrite / reportfiling / integration < completion < stacks < delivery / stackactions / results / cycletime < agentsettings < settings < setupbase / appinspect < agents / previews / readiness < setuptasks < setupguide < phases < phasescope / archiveall < refine / reasoning / coordinate / braindraft < recovery / brainreconcile / brainthreads < scheduler < ask / attention < routes / watch < httpd < board
 ```
 
 - `gitproc.py` — running git so a read stays a read: the read verbs, the
@@ -104,6 +104,14 @@ gitproc / records / redact / brainchange < config < githost / assets / agreement
   `/web/<build>/`, immutable, whatever an update does to the disk.
   `BOARD_ASSETS=disk` reads from disk, uncached, for editing. Imports
   `config` and `records`
+- `branding.py` — organization branding (task 211): the installation's
+  `branding.json` and logos in `manager/local/branding/` (or
+  `BOARD_BRANDING_DIR`), each logo checked by its bytes and an SVG
+  re-serialised from a strict subset, the interaction palette derived
+  from one colour with its WCAG checks, the snapshot taken at start and
+  served under `/brand/<revision>/`, and the local git reading of which
+  repository owns the files. Writes nothing. Imports `config` only (see
+  "Organization branding")
 - `state.py` — shared registries, event log persistence, SSE fan-out,
   and the board revision every `board` frame and state reading carries
   (task 128)
@@ -770,6 +778,197 @@ tidies that skeleton away in an external install (see "Where the work
 state is created"). Releases are cut from the
 bench repo with `release.sh` (never shipped in the artifact): it builds
 the tarball from the manifest, tags `v<VERSION>` and publishes via `gh`.
+
+## Organization branding
+
+A team can show its own logo in place of the Bench wordmark and adopt one
+primary colour for links, primary buttons, focus rings and selection
+(task 211). Everything else stays Bench's: the layout, the fonts, the
+navigation, the radii and density, every confirmation, and every
+**status** colour — an agent working, a pass, a step needing attention
+and a failure keep their colours and their words whatever colour you
+choose. The theme is a few files your team keeps in Git with the rest of
+the installation's own configuration; there is no theme designer and
+nothing to upload.
+
+### Where the theme lives, and which repository owns it
+
+One directory holds the whole theme: a manifest, `branding.json`, and the
+logo files it names. By default it is **`manager/local/branding/`** —
+project-owned, like the driver, the prompts and the local commands. A
+release never ships a file there and `update.sh` replaces only
+`manager/core/`, so an update or a reinstall keeps it byte for byte.
+`BOARD_BRANDING_DIR` in `manager/local/.env` points somewhere else; it is
+the one machine-local pointer, and the files it names are the single
+authoritative theme (a relative value is read against the tool's root).
+
+| Layout | The branding directory | The repository that owns it |
+| --- | --- | --- |
+| **Vendored** (`.task-manager/` inside the application) | `.task-manager/manager/local/branding/` | the repository the installation is committed in. A vendored install *is* part of that repository, so this is the installation's own configuration, not the application's code |
+| **Self-hosted** (a bench checkout managing itself as an install) | `manager/local/branding/` | the repository the tool directory is in. If that is bench's own upstream clone, do not commit a team theme there: use the external row instead |
+| **External** (tool, application and work state apart) | a directory in **a configuration repository of your own**, e.g. `~/bench-config/branding/`, named by `BOARD_BRANDING_DIR` | that configuration repository. A tool unpacked from a release is in no repository, and the application's checkout and the work state's task repository are not the place for it |
+
+For an external install, make the configuration repository once — `git
+init ~/bench-config` (bench never creates a repository for you), or clone
+your team's existing one — and set
+`BOARD_BRANDING_DIR=/home/you/bench-config/branding` in that machine's
+`manager/local/.env`. The `.env` stays untracked and machine-local; only
+the branding directory is shared. Nothing else moves into that
+repository, and no ignore rule changes. Settings → Appearance and the
+check command both name the directory, the repository holding it, its
+branch, remotes and whether each file is committed, modified, untracked
+or ignored — and say so when the directory is in no repository, inside
+the work state or inside the application's checkout.
+
+### 1. Add the logos and the manifest
+
+Start from the shipped example, `manager/core/branding.example/`, which
+is generic and copyable:
+
+```bash
+mkdir -p manager/local/branding
+cp manager/core/branding.example/* manager/local/branding/
+```
+
+then replace the two logos and edit the manifest. Keys starting with `_`
+are comments and are ignored; any other key this version does not read is
+reported.
+
+```json
+{
+  "v": 1,
+  "name": "Example Co",
+  "color": "#2f5d9e",
+  "surfaces": "neutral",
+  "logo": {
+    "light": "logo-light.svg",
+    "dark": "logo-dark.svg",
+    "label": "Example Co"
+  }
+}
+```
+
+| Key | Required | Value |
+| --- | --- | --- |
+| `v` | yes | `1`, the manifest version |
+| `name` | yes | the organization's display name, at most 60 characters: shown in place of the logo when there is none or it fails to load |
+| `color` | yes | the primary colour, `#rrggbb` |
+| `logo.light` | with a logo | the file drawn on Daylight's light surfaces |
+| `logo.dark` | no | the file drawn on Night's dark surfaces. Without it the light logo is drawn on a small light plate at Night, so it stays readable |
+| `logo.label` | no | what a screen reader says for the logo; defaults to `name` |
+| `surfaces` | no | `neutral` (default) or `tinted`: 5% of the colour in the header's ground, dropped if it would lower any header text's contrast |
+| `enabled` | no | `false` turns the theme off without deleting it |
+
+**Logo files.** Plain file names in the same directory — no `/`, no
+`..`, no leading `.`, and never a link. PNG, WebP or JPEG up to 256 KiB,
+16–4096 pixels wide and 16–2048 high, checked by their bytes (a PNG
+renamed `.jpg` is refused); or SVG up to 96 KiB in a strict subset:
+`svg`, `g`, `path`, `rect`, `circle`, `ellipse`, `line`, `polyline`,
+`polygon`, `defs`, `linearGradient`, `radialGradient`, `stop`, `title`,
+`desc`, with presentational attributes only and `url(#id)` references
+inside the file. Scripts, styles, event attributes, `href`, `<image>`,
+`<use>`, `<text>`, `<foreignObject>`, external `url()` and a DOCTYPE are
+refused — outline lettering as paths before exporting. The SVG served is
+re-serialised by bench from the parsed shapes, never your file's own
+bytes, and every logo is drawn with `<img>` and served sandboxed, so
+nothing in it runs. A logo is between 1:2 and 12:1 wide; the header draws
+it 26 pixels high (22 below 760px), its width following its proportions
+up to 220 pixels (150), never stretched. Artwork may carry its own
+lettering; the interface font does not change.
+
+**The colour.** Bench uses your colour as given where text in it clears
+WCAG AA — 4.5:1 against every surface it is drawn on, with an ink on a
+primary button at 4.5:1 and a focus ring at 3:1 — and otherwise darkens
+it (Daylight) or lightens it (Night) until it does. The adjustment is
+said, with both values, in Settings → Appearance and by the check
+command; it is never hidden. A colour close to one of Bench's status
+colours is noted, and status still reads in words.
+
+### 2. Check and preview, without applying anything
+
+```bash
+python3 manager/core/branding.py                # the configured directory
+python3 manager/core/branding.py --dir PATH     # any directory
+python3 manager/core/branding.py --json         # the whole reading
+```
+
+It prints the state (`active`, `partial`, `invalid`, `disabled` or
+`default`), each problem, the derived palette with its contrast ratios,
+each logo's type, size and proportions, the revision, and the git
+reading. It exits 0 when the theme is clean and 1 when anything is wrong;
+it writes, commits and restarts nothing. **Settings → Appearance**
+(`/settings/appearance`) shows the same reading: what the board serves
+now, what the files on disk say, a Daylight and a Night preview — the
+header, a link, a primary button, a focus ring, selected text, and the
+four status words in Bench's own colours — and the contrast table. The
+preview is of the files on disk; it is not saved and not active. Look at
+both themes and at a narrow window (the header at 390 pixels) before
+going on.
+
+### 3. Activate: restart the board
+
+The board reads the branding once, when it starts, and serves that
+snapshot until it stops — content-addressed under `/brand/<revision>/`,
+so a page never mixes an old logo with a new colour. Changing the files
+while it runs is shown in Settings → Appearance as *the files on disk
+differ from what this board serves*, and nothing changes in the page.
+Restart (`./.task-manager/stop.sh` then `./.task-manager/start.sh`, or
+however you run it) and reload the page. The start-up output names the
+branding in force and every problem.
+
+**Failure is recoverable.** A problem never stops a board. A manifest
+that does not parse, has no `name` or a colour that is not `#rrggbb`
+falls back to Bench's own identity whole; a missing, oversized,
+misshapen, linked or unsafe logo is dropped and the name is drawn as
+text in its place; a logo that fails to load in the browser is replaced
+by the name too. Each is named at start-up, in Settings → Appearance and
+by the check command.
+
+### 4. Commit, share and reproduce
+
+```bash
+git -C <repository> status -- <branding directory>
+git -C <repository> add <branding directory>
+git -C <repository> commit -m "Organization branding"
+git -C <repository> push          # your normal review or publishing path
+```
+
+Inspect exactly which files changed first: only the branding directory
+should. Bench commits and pushes nothing here, and nothing about
+previewing or activating a theme publishes it. On another machine, a
+clone or pull of the same repository (and, for an external install, the
+same `BOARD_BRANDING_DIR` line in that machine's `.env`) plus a restart
+reproduces the same revision — no edit of `manager/core/`, no
+machine-specific path in the manifest, no external font or image.
+
+### 5. Update, replace a logo, reset and roll back
+
+- **Update bench** with `update.sh` (or git, for a clone) as usual: the
+  branding directory is not touched, and the theme is served again after
+  the restart an update needs anyway.
+- **Replace a logo** by writing the new file under the same or a new
+  name, checking it, committing, and restarting. The revision changes
+  with the bytes, so no browser keeps an old logo.
+- **Reset to Bench** with `"enabled": false` (keeps the files), or by
+  removing the directory or the `BOARD_BRANDING_DIR` line, then restart.
+- **Roll back** with git (`git revert`, or check out the earlier files),
+  then restart.
+
+### What it does not do, and the AI WhiteBox follow-up
+
+No arbitrary CSS, HTML or JavaScript, no remote fonts or images, no font
+choice, no component, layout or navigation overrides, no per-person
+organization identity and no editable status colours. Your own Daylight
+or Night choice stays yours. Bench is still named: the header carries a
+small *on bench*, and the tab title keeps `<project> · bench`.
+
+Bench core carries no organization's branding. The AI WhiteBox
+Controller's theme is separate work on that project's own Bench, once
+this support is installed there: inspect the Controller's current
+graphic logo — the navy mark, which is the approved reference — and its
+palette, then create its project-owned theme by the steps above. A
+light-ink rendition for Night would be a new asset to approve, not one
+that already exists, and no text-only mark replaces the graphic logo.
 
 ## Installing into a project
 
@@ -3963,7 +4162,7 @@ once the board has been read.
 | `/sessions`, `/sessions/<session>` | the whole board's Sessions, and one session |
 | `/focus`, `/focus/<session>` | Focus, and one session |
 | `/sessions[/<session>]?card=<card>`, `/focus[/<session>]?card=<card>` | the same, in the activity context of one card, or of one phase and its cards (task 159) |
-| `/settings`, `/settings/<section>` | Settings → Overview, or one section: `setup`, `verification` (Checks), `acceptance` (Merge rules), `agents`, `access`, `diagnostics`, `installation`, `policy` |
+| `/settings`, `/settings/<section>` | Settings → Overview, or one section: `setup`, `verification` (Checks), `acceptance` (Merge rules), `agents`, `access`, `diagnostics`, `installation`, `appearance`, `policy` |
 | `/orchestrator`, `/orchestrator/<section>` | the Orchestrator's Overview, or one section: `ask`, `trace`, `work`, `decisions`, `phases`, `recovery`, `activity`, `agreement` |
 | `/orchestrator/trace?entry=<id>` | one decision-trace entry, opened, by its stable id (task 184); `card=` narrows it to that card's decisions |
 | `/orchestrator/<section>?card=<card>` | that section with one card or phase selected in it, named as a card's address names it |
@@ -7561,7 +7760,8 @@ enforces wears `unsupported` rather than a switch that pretends.
 The sections sit in a **sidebar** on the left, in three groups —
 **Configure** (Overview, Setup guide, Checks, Merge rules, Agents, Agent
 access — the Setup guide has a section of its own below), **Inspect**
-(Diagnostics, Installation) and **Advanced** (Advanced policy) — with the
+(Diagnostics, Installation, Appearance — organization branding, read
+only; see "Organization branding") and **Advanced** (Advanced policy) — with the
 current one marked by a bar, a heavier weight and `aria-current`, so none
 of the three is carried by colour alone. Each section opens with its own
 title and one sentence saying what it is for, and its content is a column

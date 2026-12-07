@@ -395,6 +395,7 @@ function settingsSection(key, page) {
   if (key === 'agents') return settingsAgents(page);
   if (key === 'diagnostics') return settingsDiagnostics(page);
   if (key === 'installation') return settingsInstallation(page);
+  if (key === 'appearance') return settingsInstallation(page, 'appearance');
   if (key === 'policy') return settingsPolicy(page);
   return settingsOverview(page);
 }

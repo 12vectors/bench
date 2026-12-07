@@ -489,7 +489,7 @@ class LiveBoard(unittest.TestCase):
         self.assertEqual(fetch(f"{board.url}/brand/{rev}/branding.json")[0], 404)
         # Settings reads the same reading
         _, page_data = board.get("/api/settings")
-        self.assertEqual(page_data["appearance"]["served"]["revision"], rev)
+        self.assertEqual(page_data["settings"]["appearance"]["served"]["revision"], rev)
         # change the files on disk: pending, never mixed into the page
         manifest = board.tool / "manager" / "local" / "branding" / "branding.json"
         doc = json.loads(manifest.read_text())

@@ -57,6 +57,17 @@
       "companions": true
     },
     {
+      "path": "/guides/organization-branding/",
+      "title": "Organization branding",
+      "layout": "article",
+      "section": "Guides",
+      "description": "Show your organization's logo and one primary colour in place of the Bench wordmark — kept in your installation's own Git repository, checked, previewed, activated by a restart, and kept by every update.",
+      "lede": "How a team authors, checks, activates, commits, updates and rolls back a theme: where the files live in each layout, the manifest and its limits, what bench refuses, and what never changes — layout, fonts and every status colour.",
+      "source": "AGENTS.md",
+      "from": "## Organization branding",
+      "to": "## Installing into a project"
+    },
+    {
       "path": "/concepts/stages/",
       "title": "The five stages",
       "layout": "article",

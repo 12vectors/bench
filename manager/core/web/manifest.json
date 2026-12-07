@@ -16,8 +16,8 @@
    "type": "text/javascript; charset=utf-8"
   },
   "board.css": {
-   "bytes": 171039,
-   "sha256": "2758628d4ead64a7d6b626f4053b1935b0201d997cbfad00a69f103353a24e46",
+   "bytes": 174718,
+   "sha256": "588bbb5f1da1aa1e9e4df91bcbc62f7eb88bf7bce2dd63174397c418c03e608a",
    "type": "text/css; charset=utf-8"
   },
   "fonts/-F63fjptAgt5VM-kVkqdyU8n1i8q131nj-o.woff2": {
@@ -180,6 +180,11 @@
    "sha256": "000594c36018a09e272f6af2620b65d4727f10dedc0f4b0289f2f8b5cfbf85de",
    "type": "text/javascript; charset=utf-8"
   },
+  "lib/brand.js": {
+   "bytes": 1172,
+   "sha256": "97fd846deccebc14805b2a207461144f663598683cd03aafd853b7ec7ea4e71a",
+   "type": "text/javascript; charset=utf-8"
+  },
   "lib/context.js": {
    "bytes": 6239,
    "sha256": "aeb0e884a7b73b63aaa43fb70a8bd05a959f3dab97addda999c9a95c904032fc",
@@ -271,8 +276,8 @@
    "type": "text/javascript; charset=utf-8"
   },
   "main.js": {
-   "bytes": 25523,
-   "sha256": "dbc9dd5694b109c8caaec69fc1e8377b42d1771757e5d756e88ae7b4f7ae3bc7",
+   "bytes": 25650,
+   "sha256": "b0d1ac18b4030a521b421e4b54093a7c76902159ecec25effdd643d13a8ac50c",
    "type": "text/javascript; charset=utf-8"
   },
   "views/activity.js": {
@@ -426,8 +431,8 @@
    "type": "text/javascript; charset=utf-8"
   },
   "views/settings/installation.js": {
-   "bytes": 8610,
-   "sha256": "24ce01084589259c16368f2dc6de93612e2a70de853820007f0b3756ebd8f089",
+   "bytes": 17027,
+   "sha256": "b85c6d08929cb115d21e955a3f38e2c210095d6a2a589c4877cc142881df53a2",
    "type": "text/javascript; charset=utf-8"
   },
   "views/settings/overview.js": {
@@ -461,13 +466,13 @@
    "type": "text/javascript; charset=utf-8"
   },
   "views/settings/setupcards.js": {
-   "bytes": 19617,
-   "sha256": "d294f158507b56c5da11924a26b2c878c1d0cad8242fabc09534e97616a99cdb",
+   "bytes": 19694,
+   "sha256": "4fd930c175cf711b8435529d29c625e9abc0b243c431dff0c1dcea7cd352279c",
    "type": "text/javascript; charset=utf-8"
   },
   "views/settings/shell.js": {
-   "bytes": 15051,
-   "sha256": "5ef6516d1888288fa93db7eaa1da68ad0ab04f170574f26f2273ab1432d7d3c4",
+   "bytes": 15191,
+   "sha256": "71bf2cfb5998d2cf54cec1002e4c0afa90577c4b7e82c3bef86c1c1b84dd6b5d",
    "type": "text/javascript; charset=utf-8"
   },
   "views/stale.js": {

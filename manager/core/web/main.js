@@ -8,6 +8,7 @@ import { connectStream, holdReadings, loadState, pageSettled, readingsHeld, rele
 import { S } from './app/state.js';
 import { applyTheme } from './app/theme.js';
 import { fetch, onStalePage, post } from './lib/api.js';
+import { wireBrand } from './lib/brand.js';
 import { $ } from './lib/dom.js';
 import { holdRoute, linkFor, onCardLink, plainClick, replaceRoute, routeReady, routeWrites, setRouteSource, syncRoute } from './lib/nav.js';
 import { isNarrow, logOpenKey } from './lib/layout.js';
@@ -499,6 +500,8 @@ setInterval(() => {
 }, 5000);
 
 applyTheme();
+// organization branding (task 211): a logo that fails shows the name
+wireBrand();
 // the shared agent conversations (task 205): both agents register, and
 // what this tab kept — open conversations, unsent text, request
 // identities — is read back before anything is drawn. Mounted once the

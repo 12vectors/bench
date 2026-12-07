@@ -7,7 +7,8 @@ import { sline, sref } from './overview.js';
 const SOURCE_WORD = { environment: 'environment', 'local-file': 'local .env',
                       default: 'default' };
 
-function settingsInstallation(page) {
+function settingsInstallation(page, part) {
+  if (part === 'appearance') return settingsAppearance(page.appearance);
   const i = page.installation;
   const app = i.git.application, work = i.git.workState;
   // the provenance and restart rule most rows share is said once, and a
@@ -89,6 +90,137 @@ function settingsInstallation(page) {
     sref('Operations this page does not perform',
       `<div class="skv">` + i.separateOperations.map(o =>
         `<dt>${esc(o.what)}</dt><dd>${esc(o.where)}</dd>`).join('') + `</div>`);
+}
+
+/* ── Settings → Appearance (task 211) ─────────────────────────────────── */
+
+/* Organization branding, read only: what the board serves, what the files
+   on disk say now (a preview — not a saved or active configuration), who
+   owns them in git, and what to do to activate, reset or share a change.
+   Every value comes from branding.py on the server; the preview's colours
+   are the validated hex it derived, and logos are drawn with <img> from
+   /brand/<revision>/, never as markup. Opening it writes and launches
+   nothing. */
+const MODE_NAME = { light: 'Daylight', dark: 'Night' };
+const PREVIEW_GROUND = {
+  light: { canvas: '#eaf3f4', surface: '#ffffff', text: '#12323b', muted: '#4d6e77',
+           border: '#c5d7db', running: '#0d6e8c', settled: '#5f7f33',
+           attention: '#82510a', alarm: '#b1543a' },
+  dark: { canvas: '#112329', surface: '#162c33', text: '#e9f3f3', muted: '#95afb4',
+          border: '#264349', running: '#56c2d8', settled: '#a6c96f',
+          attention: '#e5b866', alarm: '#e08a63' },
+};
+const HEX = /^#[0-9a-f]{6}$/i;
+const hex = (v, fallback) => (HEX.test(v || '') ? v : fallback);
+
+function brandPreview(reading, mode, urls, defaults) {
+  const g = PREVIEW_GROUND[mode];
+  const p = (reading.palette || {})[mode] || {};
+  const action = hex(p.action, defaults.action[mode]);
+  const ink = hex(p.onAction, mode === 'light' ? '#ffffff' : '#0a161b');
+  const canvas = reading.tint && reading.tint[mode] && reading.tint[mode].ok
+    ? hex(reading.tint[mode].canvas, g.canvas) : g.canvas;
+  const dark = urls.dark, light = urls.light;
+  const logo = !reading.active ? `<b style="color:${g.text}">bench</b>`
+    : (mode === 'dark' && dark)
+      ? `<img class="bp-logo" src="${esc(dark)}" alt="${esc(reading.label || '')}">`
+      : light
+        ? `<img class="bp-logo${mode === 'dark' ? ' bp-plated' : ''}" src="${esc(light)}" ` +
+          `alt="${esc(reading.label || '')}">`
+        : `<b style="color:${g.text}">${esc(reading.name || '')}</b>`;
+  const state = (word, color) =>
+    `<span class="bp-state" style="color:${color};border-color:${color}">${esc(word)}</span>`;
+  return `<figure class="bp" aria-label="${MODE_NAME[mode]} preview">` +
+    `<div class="bp-head" style="background:${canvas};border-color:${g.border};color:${g.text}">` +
+    logo + (reading.active ? `<span style="color:${g.muted};font-size:11px">on <b>bench</b></span>` : '') +
+    `<span class="bp-nav" style="color:${g.muted}">Board · Brain · Orchestrator · Settings</span></div>` +
+    `<div class="bp-body" style="background:${g.surface};color:${g.text};border-color:${g.border}">` +
+    `<p>A <span style="color:${action};text-decoration:underline">link</span>, ` +
+    `<span class="bp-btn" style="background:${action};color:${ink}">Primary action</span> ` +
+    `<span class="bp-focus" style="outline:2px solid ${action};outline-offset:2px;color:${g.text}">focused</span> ` +
+    `<span style="background:${action};color:${ink}">selected text</span></p>` +
+    `<p class="bp-states">Status stays Bench's, in words: ` +
+    state('Agent working', g.running) + state('Passed', g.settled) +
+    state('Needs attention', g.attention) + state('Check failed', g.alarm) +
+    `</p></div><figcaption>${MODE_NAME[mode]}${p.adjusted
+      ? ` — colour adjusted: ${esc(p.adjustment)}` : ''}</figcaption></figure>`;
+}
+
+function contrastRows(reading) {
+  if (!reading.palette) return '';
+  return ['light', 'dark'].map(mode => {
+    const p = reading.palette[mode];
+    return `<h3 class="s-ptitle">${MODE_NAME[mode]} contrast</h3><div class="skv">` +
+      p.checks.map(c => `<dt>${esc(c.pair)}</dt><dd>` +
+        `<span class="sbadge ${c.ok ? 'ok' : 'bad'}">${c.ok ? 'meets' : 'fails'}</span> ` +
+        `${esc(String(c.ratio))}:1 (needs ${esc(String(c.needs))}:1)</dd>`).join('') +
+      `<dt>tokens</dt><dd><code>action ${esc(p.action)} · ink ${esc(p.onAction)} · ` +
+      `hover ${esc(p.hover)}</code></dd></div>`;
+  }).join('');
+}
+
+function settingsAppearance(a) {
+  if (!a) return `<section class="panel"><p class="bad">The board sent no ` +
+    `appearance reading.</p></section>`;
+  const served = a.served || {}, disk = a.disk || {}, own = a.ownership || {};
+  const word = r => r.active ? (r.state === 'partial' ? 'active, with problems' : 'active')
+    : r.state === 'disabled' ? 'disabled — Bench identity'
+      : r.state === 'invalid' ? 'invalid — Bench identity' : 'Bench identity (default)';
+  const badge = r => `<span class="sbadge ${r.state === 'invalid' || r.state === 'partial'
+    ? 'bad' : r.active ? 'ok' : 'dim'}">${esc(word(r))}</span>`;
+  const list = (items, cls) => (items || []).map(x =>
+    `<p class="${cls}">${esc(x)}</p>`).join('');
+  return `<section class="panel" id="s-appearance"><div class="phead">` +
+    `<h2 class="s-ptitle">Organization branding</h2>${badge(served)}</div>` +
+    `<p class="snote">A logo and one primary colour may replace the Bench ` +
+    `wordmark and its interaction colour. Layout, fonts, navigation and ` +
+    `every status colour stay Bench's.</p>` +
+    `<div class="skv">` +
+    `<dt>served now</dt><dd>${esc(served.active ? served.name : 'Bench')}` +
+    (served.revision ? ` · revision <code>${esc(served.revision)}</code>` : '') + `</dd>` +
+    `<dt>files on disk</dt><dd>${badge(disk)}` +
+    (disk.revision ? ` revision <code>${esc(disk.revision)}</code>` : '') + `</dd>` +
+    `<dt>directory</dt><dd><code>${esc(a.dir)}</code><span class="why">` +
+    (a.source === 'default' ? 'the default, manager/local/branding/'
+      : `from ${esc(a.setting)} in manager/local/.env`) + `</span></dd>` +
+    `<dt>repository</dt><dd>${own.repository
+      ? `<code>${esc(own.repository)}</code><span class="why">${esc(own.role || '')}` +
+        `${own.branch ? ` · branch ${esc(own.branch)}` : ''}` +
+        `${own.head ? ` · at ${esc(own.head)}` : ''}` +
+        `${(own.remotes || []).length ? ` · remotes ${esc(own.remotes.join(', '))}` : ' · no remote'}</span>`
+      : 'none — not versioned'}</dd>` +
+    `<dt>in git</dt><dd><span class="sbadge ${own.state === 'committed' ? 'ok'
+      : own.state === 'absent' || own.state === 'not-in-repository' ? 'dim' : 'warn'}">` +
+    `${esc(own.state || 'unknown')}</span>` +
+    ((own.files || []).length ? `<span class="why">` + own.files.map(f =>
+      `${esc(f.state)}: ${esc(f.path)}`).join(' · ') + `</span>` : '') + `</dd>` +
+    `</div>` +
+    (a.differs ? `<p class="bad" role="status">The files on disk differ from what ` +
+      `this board serves. ${esc(a.activation)}</p>` : '') +
+    list(own.warnings, 'bad') + list(disk.problems, 'bad') + list(disk.notes, 'snote') +
+    `</section>` +
+    `<section class="panel"><div class="phead"><h2 class="s-ptitle">Preview of the ` +
+    `files on disk</h2><span class="r">not saved, not active</span></div>` +
+    `<p class="snote">How the branding on disk now would look in each theme. ` +
+    `Your own Daylight/Night choice stays yours; the organization only sets ` +
+    `the logo and colour.</p>` +
+    `<div class="bp-row">${brandPreview(disk, 'light', a.urls || {}, a.defaults)}` +
+    `${brandPreview(disk, 'dark', a.urls || {}, a.defaults)}</div>` +
+    contrastRows(disk) + `</section>` +
+    sref('Activate, reset, share and roll back',
+      `<ol>` +
+      `<li>Edit <code>branding.json</code> and the logos in <code>${esc(a.dir)}</code>; ` +
+      `check them with <code>python3 manager/core/branding.py</code>.</li>` +
+      `<li>${esc(a.activation)}</li>` +
+      `<li>Commit the directory in the repository named above and push it ` +
+      `the way that repository is shared. Bench commits and pushes nothing here.</li>` +
+      `<li>Reset to Bench: set <code>"enabled": false</code>, or remove the ` +
+      `directory, then restart. Roll back with git, then restart.</li></ol>` +
+      `<p>Limits: ${esc((a.limits.formats || []).join(', '))}; raster up to ` +
+      `${esc(String(a.limits.rasterKiB))} KiB, SVG up to ${esc(String(a.limits.svgKiB))} KiB ` +
+      `(shapes and paths only); ${esc(String(a.limits.minSide))}–${esc(String(a.limits.maxWidth))} ` +
+      `wide; between ${esc(String(a.limits.ratio[0]))}:1 and ${esc(String(a.limits.ratio[1]))}:1. ` +
+      `The guide is AGENTS.md → "Organization branding".</p>`);
 }
 
 /* Who calls this board (WP05): the two caller checks, each `report` or
