@@ -25,7 +25,7 @@ import unittest
 import benchverify as bv
 
 SECTIONS = ["overview", "setup", "verification", "acceptance", "agents", "access",
-            "diagnostics", "installation", "policy"]
+            "diagnostics", "installation", "appearance", "policy"]
 # 390px is the narrow layout the card names; 640x400 is 1280x800 at 200%
 # zoom in CSS pixels (not actual browser zoom — see verify/README.md)
 WIDTHS = [(1440, 900), (1024, 768), (640, 400), (390, 780)]

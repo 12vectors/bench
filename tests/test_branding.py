@@ -38,6 +38,7 @@ sys.path.insert(0, str(CORE))
 import branding  # noqa: E402
 import config  # noqa: E402
 
+from tests import pagesource  # noqa: E402
 from tests.test_settings_security import Board  # noqa: E402
 
 EXAMPLE = CORE / "branding.example"
@@ -296,7 +297,7 @@ class ThePage(Dir):
         self.addCleanup(patcher.stop)
 
     def html(self):
-        return (CORE / "board.html").read_bytes()
+        return pagesource.shell().encode("utf-8")
 
     def test_unbranded_page_is_bench_itself(self):
         self.booted(self.resolve())
