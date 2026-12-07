@@ -612,7 +612,7 @@ class TheBrowserCaseIsWellFormed(unittest.TestCase):
         sections = eval(re.search(r"SECTIONS = (\[.*?\])", src, re.S).group(1))
         self.assertEqual(["overview", "setup", "verification", "acceptance",
                           "agents", "access", "diagnostics", "installation",
-                          "policy"],
+                          "appearance", "policy"],
                          sections)
 
     def test_no_two_screenshots_share_a_path(self):

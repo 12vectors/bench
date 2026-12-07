@@ -299,10 +299,12 @@ class TheSiteOffersBothInstalls(unittest.TestCase):
         # The two installs lead; the guided setup of the second (task 87)
         # follows them, and delegating work to an orchestrator (task 146)
         # comes after the board is set up, and asking it questions (task
-        # 181) after that.
+        # 181) after that; giving the board an organization's branding
+        # (task 211) is a finishing touch, last.
         self.assertEqual([VENDORED, EXTERNAL,
                           "/guides/set-up-with-your-coding-agent/",
-                          "/guides/orchestration/", "/guides/ask-orchestrator/"], guides)
+                          "/guides/orchestration/", "/guides/ask-orchestrator/",
+                          "/guides/organization-branding/"], guides)
 
     def test_the_landing_page_offers_both(self):
         home = self.page("/")
