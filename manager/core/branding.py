@@ -805,7 +805,7 @@ def render_page(html: bytes) -> bytes:
     is none. Only the marked slot is replaced."""
     reading = served()
     if not reading.get("active") or START not in html or END not in html:
-        return html.replace(CSS_SLOT, b"")
+        return html
     head, _, rest = html.partition(START)
     _, _, tail = rest.partition(END)
     slot = header_html(reading).encode("utf-8")

@@ -304,7 +304,7 @@ class ThePage(Dir):
         self.assertIn(b'<svg class="mark"', out)
         self.assertNotIn(b'href="/brand/', out)
         self.assertNotIn(b'src="/brand/', out)
-        self.assertNotIn(branding.CSS_SLOT, out)
+        self.assertEqual(out, self.html(), "an unbranded page is the shell, byte for byte")
 
     def test_branded_page_replaces_only_the_slot(self):
         self.write(self.doc(name="A & B"), **{"logo_svg": LOGO})
