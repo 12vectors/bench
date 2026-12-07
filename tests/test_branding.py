@@ -288,14 +288,15 @@ class ThePalette(unittest.TestCase):
         """A brand colour must not draw a state: Settings' state words and
         every busy control read Bench's own tokens, never the interaction
         tokens branding replaces."""
-        import re
         sheet = (CORE / "web" / "board.css").read_text()
         brand = ("--action", "--s-primary", "--focus", "--select-", "--brand")
-        rules = re.findall(r"([^{}]+)\{([^{}]*)\}", sheet)
         checked = 0
-        for selector, body in rules:
+        for chunk in sheet.split("}"):
+            if "{" not in chunk:
+                continue
+            selector, body = chunk.rsplit("{", 1)
             sel = " ".join(selector.split())
-            if not (re.search(r"\.sw\.[a-z-]+", sel) or ".busy" in sel):
+            if not (".sw." in sel or ".busy" in sel):
                 continue
             checked += 1
             for token in brand:
