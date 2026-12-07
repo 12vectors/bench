@@ -95,7 +95,7 @@ nothing is re-exported, and reading a moved name on `verify` raises,
 naming its owner.
 
 `branding` (task 211) sits beside `assets` on `L2` and imports `config`
-only: an installation's organization branding — the manifest in
+and `gitproc` (its git reads go through the hardened read path directly): an installation's organization branding — the manifest in
 `manager/local/branding/` (or `BOARD_BRANDING_DIR`), its checked and
 re-serialised logo files, the interaction palette derived from one colour
 with its contrast checks, the snapshot taken at start and served

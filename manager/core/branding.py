@@ -66,7 +66,7 @@ which repository holds the directory, and whether its files are
 committed, modified, untracked or ignored — and nothing here commits,
 pushes or initializes a repository.
 
-Stdlib only. Imports `config` alone.
+Stdlib only. Imports `config`, and `gitproc` for its hardened git reads.
 
     python3 manager/core/branding.py                 # check the branding in force
     python3 manager/core/branding.py --dir PATH      # check a directory
@@ -89,6 +89,7 @@ from html import escape
 from pathlib import Path, PurePosixPath
 
 import config
+import gitproc
 
 VERSION = 1
 MANIFEST = "branding.json"
@@ -818,7 +819,7 @@ def render_page(html: bytes) -> bytes:
 
 def _git(cwd: Path, *args: str) -> str | None:
     try:
-        done = config.git_run(cwd, *args, timeout=10)
+        done = gitproc.git_run(cwd, *args, timeout=10)
     except (OSError, ValueError, Exception):
         return None
     return done.stdout.strip() if done.returncode == 0 else None

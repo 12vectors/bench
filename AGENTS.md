@@ -110,7 +110,8 @@ gitproc / records / redact / brainchange < config < githost / assets / branding 
   re-serialised from a strict subset, the interaction palette derived
   from one colour with its WCAG checks, the snapshot taken at start and
   served under `/brand/<revision>/`, and the local git reading of which
-  repository owns the files. Writes nothing. Imports `config` only (see
+  repository owns the files. Writes nothing. Imports `config` and
+  `gitproc` (see
   "Organization branding")
 - `state.py` — shared registries, event log persistence, SSE fan-out,
   and the board revision every `board` frame and state reading carries
