@@ -14,7 +14,8 @@
        buttons, focus rings and selection. Bench draws them in its accent;
        organization branding (branding.py) replaces only these, so a brand
        colour never stands for an agent running, a pass or a failure. */
-    --action:var(--accent); --action-hover:var(--accent); --on-action:var(--on-accent);
+    --action:var(--accent); --action-hover:color-mix(in oklab, var(--accent) 86%, white);
+    --on-action:var(--on-accent);
     --focus:var(--accent); --select-bg:var(--accent); --select-ink:var(--on-accent);
     --brand-canvas:var(--canvas);
     --shadow:0 10px 24px -18px rgba(0,0,0,.9);
@@ -31,7 +32,8 @@
     --accent:#0d6e8c; --calm:#5f7f33; --alarm:#b1543a; --idle:#93a8ac;
     --on-accent:#ffffff; --on-calm:#ffffff;
     --attention:#82510a;
-    --action:var(--accent); --action-hover:var(--accent); --on-action:var(--on-accent);
+    --action:var(--accent); --action-hover:color-mix(in oklab, var(--accent) 86%, black);
+    --on-action:var(--on-accent);
     --focus:var(--accent); --select-bg:var(--accent); --select-ink:var(--on-accent);
     --brand-canvas:var(--canvas);
     --shadow:0 10px 24px -20px rgba(30,50,42,.42);
@@ -698,6 +700,9 @@
     --s-ink:var(--text); --s-muted:var(--muted); --s-faint:#7f9ca3;
     --s-line:var(--border-soft); --s-line-strong:var(--border);
     --s-primary:var(--accent); --s-on-primary:var(--on-accent);
+    /* a state word's own colour: Bench's, never the brand's (task 211) */
+    --s-state:var(--accent);
+    --s-primary-hover:color-mix(in oklab, var(--s-primary) 86%, white);
     --s-current:color-mix(in oklab, var(--accent) 16%, transparent);
     --s-ok:var(--calm);
     --s-warn:#e5b866; --s-warn-bg:color-mix(in oklab, #e5b866 13%, transparent);
@@ -708,7 +713,8 @@
     --s-bg:#edf2f5; --s-panel:#ffffff; --s-subtle:#f4f7f9;
     --s-ink:#11353d; --s-muted:#4b6871; --s-faint:#557179;
     --s-line:#dbe4e8; --s-line-strong:#c4d3d8;
-    --s-primary:#0b6a78; --s-on-primary:#ffffff;
+    --s-primary:#0b6a78; --s-on-primary:#ffffff; --s-state:#0b6a78;
+    --s-primary-hover:#085a66;
     --s-current:#e1eef0;
     /* the board's pine, one step darker so a badge's word clears 4.5:1 */
     --s-ok:#4b6823;
@@ -801,8 +807,8 @@
   /* the setup guide's words (task 88): decided-later and not-applicable
      are a person's choices, so they read dashed and quiet, never green */
   .sw.tested{color:var(--s-ok);border-color:color-mix(in oklab, var(--s-ok) 45%, transparent)}
-  .sw.configured{color:var(--s-primary);
-    border-color:color-mix(in oklab, var(--s-primary) 40%, transparent)}
+  .sw.configured{color:var(--s-state);
+    border-color:color-mix(in oklab, var(--s-state) 40%, transparent)}
   .sw.decision-needed{color:var(--s-warn);background:var(--s-warn-bg);
     border-color:var(--s-warn-line)}
   .sw.deferred,.sw.not-applicable,.sw.not-inspected{color:var(--s-muted);border-style:dashed}
@@ -855,8 +861,8 @@
   @media (max-width:560px){
     #view-settings .setup-facts div{grid-template-columns:minmax(0,1fr)}
   }
-  .sw.configured-untested{color:var(--s-primary);
-    border-color:color-mix(in oklab, var(--s-primary) 40%, transparent)}
+  .sw.configured-untested{color:var(--s-state);
+    border-color:color-mix(in oklab, var(--s-state) 40%, transparent)}
   /* badges are facts and buttons are actions: a badge has no hover, is not
      a pill, and always says its meaning in words */
   .sbadge{display:inline-flex;align-items:center;gap:6px;padding:3px 9px;
@@ -879,7 +885,8 @@
   #view-settings .sb:hover{border-color:var(--s-primary);color:var(--s-primary)}
   #view-settings .sb.primary{background:var(--s-primary);border-color:var(--s-primary);
     color:var(--s-on-primary)}
-  #view-settings .sb.primary:hover{filter:brightness(1.08);color:var(--s-on-primary)}
+  #view-settings .sb.primary:hover{background:var(--s-primary-hover);
+    border-color:var(--s-primary-hover);color:var(--s-on-primary)}
   #view-settings .sb.danger{color:var(--alarm)}
   #view-settings .sb.danger:hover{border-color:var(--alarm);color:var(--alarm)}
   #view-settings .sb.link{border-color:transparent;background:transparent;
@@ -892,7 +899,7 @@
   #view-settings summary:focus-visible{outline:2px solid var(--s-primary);outline-offset:2px}
   #view-settings button.sb.armed{color:var(--alarm);border-color:var(--alarm);
     background:var(--s-panel)}
-  #view-settings button.sb.busy{color:var(--s-primary);border-color:var(--s-primary);
+  #view-settings button.sb.busy{color:var(--s-state);border-color:var(--s-state);
     background:var(--s-panel);cursor:default}
   /* the common row: label, effective value with one helper line, then the
      state word and the one action. The value is the headline. */
@@ -1500,7 +1507,7 @@
   #drawer .rmd h5{font-size:13.5px}
   #drawer .rmd h6{font-size:13px;color:var(--muted)}
   #drawer .rmd strong{color:var(--text);font-weight:600}
-  #drawer .rmd a{color:var(--accent);text-decoration:underline;text-underline-offset:2px;overflow-wrap:anywhere}
+  #drawer .rmd a{color:var(--action);text-decoration:underline;text-underline-offset:2px;overflow-wrap:anywhere}
   #drawer .rmd a:focus-visible{outline:2px solid var(--focus);outline-offset:2px;border-radius:2px}
   #drawer .rmd code{font-size:12px;overflow-wrap:anywhere;border:1px solid var(--line)}
   #drawer .rmd pre{font-family:var(--mono);font-size:12px;line-height:1.5;margin:0 0 10px;
@@ -1828,9 +1835,9 @@
   .o-btn{position:relative;display:inline-flex;align-items:center;justify-content:center;min-height:40px;
     padding:8px 14px;border:1px solid var(--border);border-radius:8px;background:var(--surface);color:var(--text);
     font:500 13px/1.25 var(--sans);text-decoration:none;cursor:pointer;text-align:center}
-  .o-btn:hover{border-color:var(--accent);color:var(--text);text-decoration:none}
+  .o-btn:hover{border-color:var(--action);color:var(--text);text-decoration:none}
   .o-btn.primary{background:var(--action);border-color:var(--action);color:var(--on-action)}
-  .o-btn.primary:hover{filter:brightness(1.08);color:var(--on-action)}
+  .o-btn.primary:hover{background:var(--action-hover);border-color:var(--action-hover);color:var(--on-action)}
   .o-btn.danger{color:var(--alarm)}
   /* armed and busy win over primary and over hover, in both themes: a
      primary's hover set its on-accent label over the armed surface —
@@ -2169,7 +2176,7 @@
   .b-rowhead{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px}
   .b-rowhead a{font-size:14.5px;font-weight:600;color:var(--text);text-decoration:underline;
     text-decoration-color:var(--accent);text-underline-offset:3px;overflow-wrap:anywhere}
-  .b-rowhead a:hover{color:var(--accent)}
+  .b-rowhead a:hover{color:var(--action)}
   .b-tomb .b-rowhead a{color:var(--muted)}
   .b-sum{margin:3px 0 0;color:var(--muted);max-width:80ch}
   .b-meta{margin:2px 0 0;color:var(--dim);font-size:11.5px;overflow-wrap:anywhere}
@@ -2276,9 +2283,9 @@
   .b-btn{display:inline-flex;align-items:center;justify-content:center;min-height:40px;padding:8px 14px;
     border:1px solid var(--border);border-radius:8px;background:var(--surface);color:var(--text);
     font:500 13px/1.25 var(--sans);cursor:pointer;text-align:center;max-width:100%;overflow-wrap:anywhere}
-  .b-btn:hover{border-color:var(--accent)}
+  .b-btn:hover{border-color:var(--action)}
   .b-btn.b-primary{background:var(--action);border-color:var(--action);color:var(--on-action)}
-  .b-btn.b-primary:hover{filter:brightness(1.08)}
+  .b-btn.b-primary:hover{background:var(--action-hover);border-color:var(--action-hover)}
   .b-btn.b-alarm{color:var(--alarm)}
   .b-btn.armed,.b-btn.armed:hover,.b-btn.b-primary.armed{color:var(--alarm);border-color:var(--alarm);
     background:var(--surface);filter:none;font-weight:600}
@@ -2402,7 +2409,7 @@
   .b-hbitem:first-child{border-top:0}
   .b-hbitem .b-rowhead a{font-size:14px;font-weight:600;color:var(--text);text-decoration:underline;
     text-decoration-color:var(--accent);text-underline-offset:3px}
-  .b-hbitem .b-rowhead a:hover{color:var(--accent)}
+  .b-hbitem .b-rowhead a:hover{color:var(--action)}
   .b-hb-missing,.b-hb-retired,.b-hb-duplicate,.b-hb-invalid,.b-hb-superseded{border-left:3px solid var(--alarm);padding-left:8px}
   .b-hb-historical,.b-hb-unassessed,.b-hb-convention{border-left:3px solid var(--idle);padding-left:8px}
   .b-remedy{color:var(--text)}
@@ -2482,7 +2489,7 @@
   .bn-act{display:flex;align-items:center;gap:4px 12px;flex-wrap:wrap;font-size:12px}
   .bn-act .bn-lab{color:var(--dim)}
   .bn-act a{color:var(--muted);text-decoration:underline;text-underline-offset:3px}
-  .bn-act a:hover{color:var(--accent)}
+  .bn-act a:hover{color:var(--action)}
   .bn-act a[hidden]{display:none}
   /* a breadcrumb trail: each step a way back, the last where you are */
   .crumbs ol{display:flex;flex-wrap:wrap;align-items:center;gap:2px 0;list-style:none;margin:0;padding:0;
@@ -2490,7 +2497,7 @@
   .crumbs li{display:flex;align-items:center;min-width:0}
   .crumbs li + li::before{content:'›';color:var(--dim);padding:0 7px}
   .crumbs a{color:var(--muted);text-decoration:underline;text-underline-offset:3px;overflow-wrap:anywhere}
-  .crumbs a:hover{color:var(--accent)}
+  .crumbs a:hover{color:var(--action)}
   .crumbs [aria-current]{color:var(--text);font-weight:500;overflow-wrap:anywhere}
   #drawer .dhead .crumbs{margin:0 0 6px}
   #drawer .dact-links{font-size:12px;margin:0 0 8px;display:flex;flex-wrap:wrap;gap:4px 8px;align-items:baseline}

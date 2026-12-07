@@ -280,8 +280,40 @@ class ThePalette(unittest.TestCase):
                       "--s-primary:"):
             self.assertIn(token, css)
         for semantic in ("--accent:", "--calm:", "--alarm:", "--idle:",
-                         "--attention:", "--text:", "--sans", "--radius"):
+                         "--attention:", "--text:", "--sans", "--radius",
+                         "--s-state:"):
             self.assertNotIn(semantic, css)
+
+    def test_state_words_and_busy_never_ride_a_brand_token(self):
+        """A brand colour must not draw a state: Settings' state words and
+        every busy control read Bench's own tokens, never the interaction
+        tokens branding replaces."""
+        import re
+        sheet = (CORE / "web" / "board.css").read_text()
+        brand = ("--action", "--s-primary", "--focus", "--select-", "--brand")
+        rules = re.findall(r"([^{}]+)\{([^{}]*)\}", sheet)
+        checked = 0
+        for selector, body in rules:
+            sel = " ".join(selector.split())
+            if not (re.search(r"\.sw\.[a-z-]+", sel) or ".busy" in sel):
+                continue
+            checked += 1
+            for token in brand:
+                self.assertNotIn(f"var({token}", body, f"{sel} uses {token}")
+        self.assertGreater(checked, 5)
+        css = branding.stylesheet(self.example_reading()).decode()
+        self.assertIn("--s-primary-hover:", css)
+
+    def example_reading(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shutil.copytree(EXAMPLE, Path(tmp) / "b")
+            return branding.resolve(Path(tmp) / "b")
+
+    def test_primary_hover_uses_the_derived_hover(self):
+        sheet = (CORE / "web" / "board.css").read_text()
+        self.assertIn(".o-btn.primary:hover{background:var(--action-hover)", sheet)
+        self.assertIn(".b-btn.b-primary:hover{background:var(--action-hover)", sheet)
+        self.assertIn("#view-settings .sb.primary:hover{background:var(--s-primary-hover)", sheet)
 
     def test_tint_is_dropped_when_it_would_lower_contrast(self):
         for mode in ("light", "dark"):
@@ -436,6 +468,61 @@ class Journeys(unittest.TestCase):
         self.assertIn(["tree", "manager/core"], entries)
         update = (REPO / "update.sh").read_text()
         self.assertNotIn("manager/local/branding", update)
+
+    def test_self_hosted_install_clone_reproduces_the_theme(self):
+        # the tool directory is the top of its own repository
+        tool = self.tmp / "bench"
+        tool.mkdir()
+        git(tool, "init", "-q", "-b", "main")
+        branding_dir = tool / "manager" / "local" / "branding"
+        self.theme(branding_dir)
+        commit(tool, "branding")
+        clone = self.tmp / "clone"
+        subprocess.run(["git", "clone", "-q", str(tool), str(clone)], check=True)
+        cloned = clone / "manager" / "local" / "branding"
+        self.assertEqual(branding.resolve(branding_dir)["revision"],
+                         branding.resolve(cloned)["revision"])
+        with mock.patch.object(config, "TM_ROOT", clone), \
+                mock.patch.object(config, "REPO", clone), \
+                mock.patch.object(config, "work_root", lambda: clone):
+            own = branding.ownership(cloned)
+        self.assertEqual(own["state"], "committed")
+        self.assertIn("self-hosted", own["role"])
+        self.assertTrue(any("BOARD_BRANDING_DIR" in w for w in own["warnings"]))
+
+    def test_vendored_role_is_named(self):
+        app = self.tmp / "app"
+        tool = app / ".task-manager"
+        branding_dir = tool / "manager" / "local" / "branding"
+        app.mkdir()
+        git(app, "init", "-q", "-b", "main")
+        self.theme(branding_dir)
+        commit(app, "branding")
+        with mock.patch.object(config, "TM_ROOT", tool), \
+                mock.patch.object(config, "REPO", app), \
+                mock.patch.object(config, "work_root", lambda: tool):
+            own = branding.ownership(branding_dir)
+        self.assertEqual(own["role"], "installation (vendored in the application)")
+
+    def test_reinstall_and_core_replacement_keep_the_theme(self):
+        """install.py run twice over a themed vendored install, then the
+        update's step — manager/core replaced wholesale — leave the theme's
+        bytes and its revision exactly as they were."""
+        from tests import test_install_first_boot as host_kit
+        tm = host_kit.make_host(self.tmp)
+        branding_dir = tm / "manager" / "local" / "branding"
+        self.theme(branding_dir)
+        before = {f.name: f.read_bytes() for f in branding_dir.iterdir()}
+        revision = branding.resolve(branding_dir)["revision"]
+        for _ in range(2):
+            run = host_kit.run_install(tm)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        shutil.rmtree(tm / "manager" / "core")
+        shutil.copytree(CORE, tm / "manager" / "core",
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        after = {f.name: f.read_bytes() for f in branding_dir.iterdir()}
+        self.assertEqual(before, after)
+        self.assertEqual(branding.resolve(branding_dir)["revision"], revision)
 
     def test_state_directory_is_refused(self):
         with mock.patch.object(config, "STATE", self.tmp / "state"):

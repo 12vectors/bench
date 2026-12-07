@@ -690,7 +690,10 @@ def stylesheet(reading: dict) -> bytes:
         if t and t["ok"]:
             tokens["--brand-canvas"] = t["canvas"]
         out.append(sel + "{" + ";".join(f"{k}:{v}" for k, v in tokens.items()) + "}")
+        # --s-state (a Settings state word, a busy button) is not here: it
+        # stays Bench's whatever the brand colour.
         settings = {"--s-primary": p["action"], "--s-on-primary": p["onAction"],
+                    "--s-primary-hover": p["hover"],
                     "--s-current": (p["current"] or
                                     f"color-mix(in oklab, {p['action']} 16%, transparent)")}
         out.append(f"{sel} #view-settings" + "{" +
@@ -889,6 +892,12 @@ def ownership(base: Path | None = None) -> dict:
             out["warnings"].append(
                 "the branding directory is inside the work state (the task "
                 "repository); keep it with the installation's configuration")
+        elif resolved == app and tool == resolved:
+            out["role"] = "installation (self-hosted: the tool's own checkout)"
+            out["warnings"].append(
+                "a self-hosted checkout is shared with bench's own source; if "
+                "it is bench's upstream clone, keep a team theme in a "
+                "configuration repository of your own (BOARD_BRANDING_DIR)")
         elif resolved == app and tool.is_relative_to(app):
             out["role"] = "installation (vendored in the application)"
         elif tool.is_relative_to(resolved):
