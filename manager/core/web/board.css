@@ -14,7 +14,7 @@
        buttons, focus rings and selection. Bench draws them in its accent;
        organization branding (branding.py) replaces only these, so a brand
        colour never stands for an agent running, a pass or a failure. */
-    --action:var(--accent); --action-hover:color-mix(in oklab, var(--accent) 86%, white);
+    --action:var(--accent); --action-hover:#6ecbdd;
     --on-action:var(--on-accent);
     --focus:var(--accent); --select-bg:var(--accent); --select-ink:var(--on-accent);
     --brand-canvas:var(--canvas);
@@ -32,7 +32,7 @@
     --accent:#0d6e8c; --calm:#5f7f33; --alarm:#b1543a; --idle:#93a8ac;
     --on-accent:#ffffff; --on-calm:#ffffff;
     --attention:#82510a;
-    --action:var(--accent); --action-hover:color-mix(in oklab, var(--accent) 86%, black);
+    --action:var(--accent); --action-hover:#0b5f78;
     --on-action:var(--on-accent);
     --focus:var(--accent); --select-bg:var(--accent); --select-ink:var(--on-accent);
     --brand-canvas:var(--canvas);
@@ -702,7 +702,9 @@
     --s-primary:var(--accent); --s-on-primary:var(--on-accent);
     /* a state word's own colour: Bench's, never the brand's (task 211) */
     --s-state:var(--accent);
-    --s-primary-hover:color-mix(in oklab, var(--s-primary) 86%, white);
+    /* the accent 14% toward white (light: toward black), as plain hex so a
+       reader of the computed colour gets rgb, never an oklab() string */
+    --s-primary-hover:#6ecbdd;
     --s-current:color-mix(in oklab, var(--accent) 16%, transparent);
     --s-ok:var(--calm);
     --s-warn:#e5b866; --s-warn-bg:color-mix(in oklab, #e5b866 13%, transparent);
