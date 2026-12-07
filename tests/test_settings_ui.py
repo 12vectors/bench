@@ -481,7 +481,7 @@ class ASurfaceOfItsOwn(Source):
         rows = re.findall(r"\['(\w+)', '([^']+)', '(\w+)',\s*'([^']+)'\]", sections)
         self.assertEqual(["overview", "setup", "verification", "acceptance",
                           "agents", "access", "diagnostics", "installation",
-                          "policy"],
+                          "appearance", "policy"],
                          [r[0] for r in rows])
         self.assertIn("<h1 id=\"s-title\" tabindex=\"-1\">${esc(title)}</h1>",
                       self.body("renderSettingsNow"))
