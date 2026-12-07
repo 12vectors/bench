@@ -69,6 +69,7 @@ import brainreconcile
 import brainthreads
 import brainreviews  # noqa: F401
 import brainwrite  # noqa: F401
+import branding
 import handbook  # noqa: F401
 import adoption  # noqa: F401
 import seedsources  # noqa: F401
@@ -215,6 +216,15 @@ def boot_assets() -> None:
               f"--write rewrites the manifest, and BOARD_ASSETS=disk serves "
               f"from disk without a snapshot.")
         raise SystemExit(2) from None
+    # Organization branding (task 211): read once, like the assets, so a
+    # page never mixes two revisions. A problem is a note and Bench's own
+    # identity, never a reason not to serve.
+    reading = branding.boot()
+    if reading.get("active"):
+        print(f"branding: {reading['name']} ({reading['state']}, revision "
+              f"{reading['revision']}) from {reading['dir']}")
+    for problem in reading.get("problems", []):
+        print(f"branding: {problem}")
 
 
 def main() -> None:

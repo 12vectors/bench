@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 48" width="200" height="48">
+  <title>Example Co</title>
+  <!-- the same mark in light ink, for Night's dark surfaces -->
+  <rect x="2" y="4" width="40" height="40" rx="9" fill="#8fb4e8"/>
+  <circle cx="22" cy="24" r="10" fill="none" stroke="#0c1a20" stroke-width="5"/>
+  <rect x="54" y="12" width="120" height="10" rx="5" fill="#e9f3f3"/>
+  <rect x="54" y="28" width="82" height="8" rx="4" fill="#8fb4e8"/>
+</svg>

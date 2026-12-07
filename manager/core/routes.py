@@ -35,6 +35,7 @@ import assets
 import agentsettings
 import adoption
 import brain
+import branding
 import braincomments
 import braindraft
 import brainthreads
@@ -475,6 +476,9 @@ def page_bytes() -> bytes:
     html = assets.page_html() or b""
     title = escape(f"{config.PROJECT} · bench").encode("utf-8")
     html = _TITLE.sub(lambda _: b"<title>" + title + b"</title>", html, count=1)
+    # organization branding (task 211): the snapshot taken at start, in the
+    # header's brand slot, or the page unchanged — Bench's own identity
+    html = branding.render_page(html)
     return html.replace(assets.PLACEHOLDER,
                         assets.current_build().encode("ascii"))
 
@@ -581,6 +585,31 @@ def get_web(req) -> None:
     req.send(200, served.body, served.type,
              {"Cache-Control": served.cache,
               "X-Content-Type-Options": "nosniff"})
+
+
+def get_brand(req) -> None:
+    """`/brand/<revision>/<file>`: one file of organization branding (task
+    211) — the generated stylesheet or a checked logo — under the revision
+    that names its exact bytes: the one this board serves, or the disk
+    reading Settings → Appearance previews. Immutable, never sniffed, and
+    an image opened on its own is sandboxed. Anything else is a 404."""
+    revision, _, name = req.path[len("/brand/"):].partition("/")
+    found = branding.lookup(revision, name)
+    if found is None:
+        req.send(404, b"not found", "text/plain")
+        return
+    body, kind = found
+    req.send(200, body, kind,
+             {"Cache-Control": assets.IMMUTABLE,
+              "X-Content-Type-Options": "nosniff",
+              "Content-Security-Policy": branding.ASSET_POLICY})
+
+
+def get_branding(req) -> None:
+    # Settings → Appearance: the branding served, the branding on disk
+    # now and whether they differ, who owns the files. A read: it writes,
+    # commits, fetches and launches nothing.
+    req.reply(200, {"branding": branding.public()})
 
 
 def get_tasks(req) -> None:
@@ -2811,6 +2840,8 @@ ROUTES = (
     Route("GET", "/settings", "read", get_ui_page),
     Route("GET", "/settings/*", "read", get_ui_page),
     Route("GET", "/web/*", "read", get_web),
+    Route("GET", "/brand/*", "read", get_brand),
+    Route("GET", "/api/branding", "read", get_branding),
     Route("GET", "/api/tasks", "read", get_tasks),
     Route("GET", "/api/state", "read", get_state),
     Route("GET", "/api/session", "read", get_session),

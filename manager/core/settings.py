@@ -66,6 +66,7 @@ import time
 from pathlib import Path
 
 import agentsettings
+import branding
 import callers
 import config
 import doctor
@@ -543,6 +544,10 @@ CATALOGUE = (
      "whether the page's assets are served from the snapshot taken at "
      "start (snapshot) or read from disk on every request, for editing "
      "(disk)"),
+    ("BOARD_BRANDING_DIR", "installation", "restart",
+     "where this installation's organization branding lives — a logo and "
+     "one colour; empty is manager/local/branding/ (see Settings → "
+     "Appearance)"),
 )
 
 APPLIES_AT = {
@@ -2340,6 +2345,9 @@ def page() -> dict:
         "access": access(doc),
         "diagnostics": diagnostics(),
         "installation": installation(),
+        # Settings → Appearance (task 211): the organization branding served,
+        # the files on disk now and who owns them — read only
+        "appearance": branding.public(),
         "ci": ci(doc),
         "settings": catalog(),
         # Settings → Agents: harness, model and prompt templates per

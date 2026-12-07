@@ -916,6 +916,8 @@ ROUTES: dict[str, str] = {
     "GET /files/*": "read",
     "GET /index.html": "read",
     "GET /web/*": "read",
+    "GET /brand/*": "read",
+    "GET /api/branding": "read",
     "POST /api/agent/act-pr": "browser-mutation",
     "POST /api/agent/review": "browser-mutation",
     "POST /api/agent/review-pr": "browser-mutation",

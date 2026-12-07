@@ -1,0 +1,18 @@
+{
+  "_about": "Organization branding, version 1. Copy this directory to manager/local/branding/ (or to the directory BOARD_BRANDING_DIR names), replace the logos and the colour, check it with `python3 manager/core/branding.py`, commit it, and restart the board.",
+  "v": 1,
+  "_name": "The organization's display name: shown when there is no logo or an image fails, and in Settings.",
+  "name": "Example Co",
+  "_color": "One primary colour, #rrggbb. Bench derives links, primary buttons, focus and selection from it, adjusted per theme until they meet WCAG AA. Running, success, attention and failure colours stay Bench's.",
+  "color": "#2f5d9e",
+  "_surfaces": "\"neutral\" (default) or \"tinted\": 5% of the colour in the header's ground, kept only while header text still meets contrast.",
+  "surfaces": "neutral",
+  "logo": {
+    "_files": "Plain file names in this directory. PNG, WebP or JPEG up to 256 KiB, or SVG up to 96 KiB in the safe subset (shapes and paths; outline any lettering). Between 1:2 and 12:1 wide.",
+    "light": "logo-light.svg",
+    "_dark": "Optional: drawn on Night's dark surfaces. Without it the light logo sits on a light plate at Night.",
+    "dark": "logo-dark.svg",
+    "_label": "What a screen reader says for the logo. Defaults to the name.",
+    "label": "Example Co"
+  }
+}

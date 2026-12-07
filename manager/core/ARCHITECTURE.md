@@ -40,7 +40,7 @@ composition.
 ```architecture current
 L0  gitproc records redact brainchange
 L1  config
-L2  githost assets agreements operations decisiontrace
+L2  githost assets branding agreements operations decisiontrace
 L3  state reports templates gitrepo verifierreport workbase
 L4  taskfiles
 L5  plans profiles execowner movements decisions brain
@@ -93,6 +93,16 @@ reuse selection (together, under one lock), the execution, cancellation,
 recovery and the board's reading. Consumers ask each owner directly;
 nothing is re-exported, and reading a moved name on `verify` raises,
 naming its owner.
+
+`branding` (task 211) sits beside `assets` on `L2` and imports `config`
+only: an installation's organization branding — the manifest in
+`manager/local/branding/` (or `BOARD_BRANDING_DIR`), its checked and
+re-serialised logo files, the interaction palette derived from one colour
+with its contrast checks, the snapshot taken at start and served
+content-addressed under `/brand/<revision>/`, and the local git reading of
+which repository owns the files. It writes nothing. `routes` (the page's
+brand slot, `/brand/*`, `/api/branding`), `settings` (Settings →
+Appearance) and `board` (the boot read) import it.
 
 `brainchange` (task 209) is a stdlib leaf on `L0`: the exact line
 difference one Brain write made (hunks, sections, renamed headings, the
@@ -476,7 +486,7 @@ be checked against it when they land. Not enforced.
 ```architecture proposed
 L0  gitproc records redact brainchange
 L1  config
-L2  state reports templates gitrepo assets verifierreport agreements operations workbase decisiontrace
+L2  state reports templates gitrepo assets branding verifierreport agreements operations workbase decisiontrace
 L3  githost
 L4  taskfiles
 L5  profiles plans execowner movements decisions brain

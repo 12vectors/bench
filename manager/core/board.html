@@ -19,14 +19,22 @@
 <meta name="bench-build" content="__BUILD__">
 <link rel="stylesheet" href="/web/__BUILD__/fonts/plex.css">
 <link rel="stylesheet" href="/web/__BUILD__/board.css">
+<!-- organization branding's interaction tokens, when it is in force (task
+     211): /brand/<revision>/brand.css, generated from validated colours
+     only. Absent, Bench's own tokens stand. -->
+<!--brand:css-->
 </head>
 <body>
 <header>
   <!-- The wordmark, one glyph per path, on a 1000-unit em: baseline at y=740,
        x-height top at 210, ascender at 0; the box runs to 746 to hold the
        round letters' overshoot. Translations are the advance widths with the
-       design's -.015em tracking already folded in. -->
-  <div class="brand">
+       design's -.015em tracking already folded in.
+       The brand slot (task 211): with organization branding in force the
+       server replaces everything between the two brand markers with the
+       organization's logo, its name and a small "on bench" (branding.py);
+       without it the page is exactly this. -->
+  <!--brand:start--><div class="brand">
     <svg class="mark" viewBox="0 0 2674 746" fill-rule="evenodd" role="img" aria-label="bench">
       <path id="mark-b" d="M15 0H178V210H330C450 210 565 305 565 420V530C565 645 450 740 330 740H15V648H60V92H15ZM178 314V636H305C385 636 447 585 447 530V420C447 365 385 314 305 314Z"/>
       <path transform="translate(565)" d="M205 204H319C415 204 494 283 494 379V522H148V582C148 616 172 642 206 642H330C395 642 445 615 470 566V670C440 712 390 746 319 746H205C109 746 30 667 30 571V379C30 283 109 204 205 204ZM148 428V368C148 335 172 308 206 308H318C352 308 376 335 376 368V428Z"/>
@@ -35,7 +43,7 @@
       <path transform="translate(2094)" d="M15 0H178V210H330C450 210 520 300 520 400V648H565V740H357V648H402V400C402 345 375 314 320 314H178V648H223V740H15V648H60V92H15Z"/>
     </svg>
     <span class="path" id="root"></span>
-  </div>
+  </div><!--brand:end-->
   <!-- the four primary destinations, in this order (task 159). Links, not
        buttons (task 134): each has an address, so a modifier-click or a
        middle-click opens it in a new tab. Phases, Sessions and Focus live
