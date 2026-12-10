@@ -749,11 +749,15 @@ def finish(phase: dict, tasks: list[dict]) -> dict | None:
     failed = None if _has_pr(phase["file"]) else changes.open_failure(phase["file"])
     if failed:
         # the move and the branch happened; the PR did not, and the
-        # receipt says so rather than reading as the whole ending
-        words += f". Its PR was not opened: {failed['detail']}"
+        # receipt says so rather than reading as the whole ending (kept
+        # within the 400 characters a receipt holds)
+        words = ("every member is integrated and the phase card is in "
+                 "review/, but its PR was not opened")
         if failed.get("code") == changes.BaseAhead.code:
-            words += (" — this phase scope asks again once the base is "
-                      "published")
+            words += (": the application base was ahead of its remote — this "
+                      "phase scope asks again once the base is published")
+        else:
+            words += f": {failed['detail']}"
     return _ended(op, "finished", words)
 
 
