@@ -215,6 +215,14 @@ class _Quiet(ValueError):
     automatic path swallows these; the explicit action still shows them."""
 
 
+class BaseAhead(ValueError):
+    """The PR guard's refusal: the application base holds commits its
+    remote does not, so a PR opened now would drag them along (task 212
+    names it, so a recorded failure can say which refusal it was)."""
+
+    code = "base-ahead"
+
+
 # ── why a card's PR could not be opened (task 166) ─────────────────────
 
 
@@ -222,16 +230,19 @@ def _open_failure_path(filename: str) -> Path:
     return _snapshot_path(filename, "pr-open")
 
 
-def _remember_open_failure(filename: str, detail: str) -> None:
+def _remember_open_failure(filename: str, detail: str,
+                           code: str | None = None) -> None:
     """Keep the actual reason the last attempt to open this card's PR
     failed — the base ahead of its remote, a push refused — so the card,
     its delivery status and an orchestration blocker can say it, rather
     than a generic "no pull request". Machine-local beside the PR
-    snapshot; scrubbed; overwritten whole; cleared once a PR is opened."""
+    snapshot; scrubbed; overwritten whole; cleared once a PR is opened.
+    `code` names the refusal where it has one (`base-ahead`)."""
     try:
         records.write_json(_open_failure_path(filename), {
             "v": 1, "task": filename, "at": time.time(),
-            "detail": redact.scrub(str(detail), "[redacted]")[:400]})
+            "detail": redact.scrub(str(detail), "[redacted]")[:400],
+            **({"code": code} if code else {})})
     except OSError:
         pass
 
@@ -252,7 +263,37 @@ def open_failure(filename: str) -> dict | None:
         return None
     if not isinstance(data, dict) or not data.get("detail"):
         return None
-    return {"at": data.get("at"), "detail": str(data["detail"])}
+    code = data.get("code")
+    return {"at": data.get("at"), "detail": str(data["detail"]),
+            "code": code if isinstance(code, str) else None}
+
+
+def base_ahead() -> int | None:
+    """How many commits the application base holds that its remote, as
+    last fetched or pushed, does not — read locally: no fetch, no push.
+    None when it cannot be read (no remote, no remote-tracking branch)."""
+    rname = remote()
+    if rname is None:
+        return None
+    base = config.APP_BASE
+    found = _run(["git", "rev-list", "--count", f"{rname}/{base}..{base}"])
+    count = found.stdout.strip()
+    return int(count) if found.returncode == 0 and count.isdigit() else None
+
+
+def published_since_refusal(filename: str) -> bool:
+    """Task 212. Was this card's last PR attempt refused *only* because
+    the application base was ahead of its remote, and is the base no
+    longer ahead? Then the reason for the refusal is gone — most often
+    the board's own bookkeeping commit, whose push was still on its way
+    when the PR was asked for, has since been published — and asking
+    again is safe: the guard is read afresh (with a fetch) by the
+    attempt itself. A base still ahead, one that cannot be read, or any
+    other refusal answers False. A read: nothing is fetched or pushed."""
+    failed = open_failure(filename)
+    if not failed or failed.get("code") != BaseAhead.code:
+        return False
+    return base_ahead() == 0
 
 
 def maybe_open_pr(filename: str) -> None:
@@ -274,7 +315,7 @@ def maybe_open_pr(filename: str) -> None:
         # reason no longer describes this card, so it is not kept showing.
         _forget_open_failure(filename)
     except ValueError as exc:
-        _remember_open_failure(filename, str(exc))
+        _remember_open_failure(filename, str(exc), getattr(exc, "code", None))
         state.record_board_event({
             "kind": "agent", "actor": "board", "file": filename,
             "summary": str(exc)})
@@ -298,7 +339,7 @@ def open_pr_now(filename: str) -> str:
         _forget_open_failure(filename)
         raise
     except ValueError as exc:
-        _remember_open_failure(filename, str(exc))
+        _remember_open_failure(filename, str(exc), getattr(exc, "code", None))
         raise
     finally:
         _OPENING.discard(filename)
@@ -350,7 +391,7 @@ def _open_pr(filename: str) -> str:
         ahead = _run(["git", "rev-list", "--count",
                       f"{rname}/{base}..{base}"]).stdout.strip()
         if ahead.isdigit() and int(ahead) > 0:
-            raise ValueError(f"won't open a PR for {filename}: {base} is {ahead} "
+            raise BaseAhead(f"won't open a PR for {filename}: {base} is {ahead} "
                              f"commits ahead of {rname} — push {base} first (or, "
                              f"if they duplicate work {rname} already has, keep "
                              f"them under a ref of your own and bring {base} "

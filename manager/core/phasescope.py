@@ -54,6 +54,7 @@ import time
 
 import agents
 import agreements
+import changes
 import config
 import decisions
 import execowner
@@ -65,7 +66,7 @@ import records
 import state
 import taskfiles
 
-ACTIONS = ("prepare", "integrate", "finish")
+ACTIONS = ("prepare", "integrate", "finish", "publish")
 # Stages whose phase cards the upgrade moves to the unified model. Backlog
 # phases need nothing (they are not queued) and Done ones are history.
 ACTIVE = ("to-do", "in-progress", "review")
@@ -742,9 +743,80 @@ def finish(phase: dict, tasks: list[dict]) -> dict | None:
         phases.finish(_phase_record(phase))
     except (ValueError, OSError, phases.Halt) as exc:
         return _refused(op, "finish-refused", str(exc))
-    return _ended(op, "finished", "every member is integrated: the phase "
-                  "branch is published and the phase card is in review/ — "
-                  "integrated is not delivered; its merge follows its own rule")
+    words = ("every member is integrated: the phase branch is published and "
+             "the phase card is in review/ — integrated is not delivered; its "
+             "merge follows its own rule")
+    failed = None if _has_pr(phase["file"]) else changes.open_failure(phase["file"])
+    if failed:
+        # the move and the branch happened; the PR did not, and the
+        # receipt says so rather than reading as the whole ending
+        words += f". Its PR was not opened: {failed['detail']}"
+        if failed.get("code") == changes.BaseAhead.code:
+            words += (" — this phase scope asks again once the base is "
+                      "published")
+    return _ended(op, "finished", words)
+
+
+def _has_pr(filename: str) -> bool:
+    stage = taskfiles.find_stage_of(filename)
+    if not stage:
+        return False
+    try:
+        return bool(taskfiles.read_task(config.TASKS / stage / filename, stage).get("pr"))
+    except OSError:
+        return False
+
+
+# at most this many attempts to open a phase's PR for one reading of its
+# branch and its base; a crash's abandoned attempt is asked again, never
+# a refusal (task 212)
+PUBLISH_ATTEMPTS = 3
+
+
+def publish(phase: dict) -> dict | None:
+    """Task 212. A phase this scope finished whose PR was refused only
+    because the application base was ahead of its remote — the board's
+    own move into review/, committed and still on its way to the remote
+    when the PR was asked for — gets its PR opened once the base is
+    published. Finishing promised that PR, so this scope owns asking for
+    it again; nothing else does on a board that syncs.
+
+    Bounded and conservative. Asked only while the recorded refusal is
+    the base-ahead one and the base reads published (locally, nothing
+    fetched): a base genuinely ahead — a person's unpushed commit, a push
+    the network failed — is never retried and never published from here.
+    One attempt per reading of the phase branch's tip and the base's tip;
+    a refusal is not asked again until one of them moves, and a crash's
+    abandoned intent at most `PUBLISH_ATTEMPTS` times. The attempt is
+    `changes.maybe_open_pr` itself: the guard read afresh with a fetch,
+    the card's PR line checked first, a PR the host already has adopted
+    rather than duplicated."""
+    filename = phase["file"]
+    if phase.get("pr") or not changes.published_since_refusal(filename):
+        return None
+    answer = orchestrator.authorize("finish", filename)
+    if not answer["allowed"]:
+        return {"card": filename, "action": "publish",
+                "outcome": "not-authorized", "code": answer["code"],
+                "reason": answer["reason"]}
+    tip = phases.branch_tip(agents.phase_branch(filename)) or "no-branch"
+    base = phases.branch_tip(config.APP_BASE) or "no-base"
+    basis = f"{tip[:20]}:{base[:20]}"
+    prior = [o for o in operations.for_card(filename, "publish")
+             if o.get("basis") == basis]
+    if (any(o["status"] != "abandoned" for o in prior)
+            or len(prior) >= PUBLISH_ATTEMPTS):
+        return None
+    op = _begin("publish", phase, basis, answer)
+    if op is None:
+        return None
+    changes.maybe_open_pr(filename)
+    if _has_pr(filename):
+        return _ended(op, "opened", "the base is published: the phase's PR "
+                      "is open")
+    failed = changes.open_failure(filename)
+    return _refused(op, "publish-refused",
+                    (failed or {}).get("detail") or "the PR was not opened")
 
 
 def integrate(member: dict, head: str) -> dict:
@@ -773,7 +845,9 @@ def integrate(member: dict, head: str) -> dict:
 
 def run(board: dict) -> list[dict]:
     """A phase scope's own steps in one pass, for every queued phase:
-    prepare, freshen, finish. Called by `scheduler.run_pass` under its
+    prepare, freshen, finish — and, for a finished phase in review/ whose
+    PR only an unpublished base refused, publish (task 212). Called by
+    `scheduler.run_pass` under its
     lock, before member launches are planned. A phase held by the upgrade
     (`migrating`) is skipped until its hold clears."""
     reading = agreements.effective()
@@ -783,11 +857,18 @@ def run(board: dict) -> list[dict]:
     running = _running()
     results = []
     for phase in [t for t in tasks if t.get("isPhase") and mode(t) == "scoped"
-                  and t["stage"] in ("to-do", "in-progress")]:
+                  and t["stage"] in ("to-do", "in-progress", "review")]:
         here = agreements.scope(reading, f"phase:{_number(phase)}")
         if here is None or not here["active"]:
             continue
         try:
+            if phase["stage"] == "review":
+                # finished: the one step left here is the PR its finish
+                # promised, where only an unpublished base refused it
+                published = publish(phase)
+                if published:
+                    results.append(published)
+                continue
             done = prepare(phase)
             if done:
                 results.append(done)
@@ -859,6 +940,13 @@ def reconcile(ops: list[dict] | None = None) -> list[dict]:
                 reason="the phase branch does not hold the head: the local "
                        "merge did not happen", observed="reconciled: nothing "
                        "merged"))
+            continue
+        if op["action"] == "publish" and _has_pr(filename):
+            words = "reconciled: the phase card holds its PR"
+            done = operations.update(op["key"], "ended", outcome="opened",
+                                     observed=words)
+            _note(done, "receipt", "opened", words)
+            changed.append(done)
             continue
         changed.append(operations.update(
             op["key"], "abandoned", code="unconfirmed",
