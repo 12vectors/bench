@@ -61,15 +61,13 @@ class PublishedSinceRefusal(unittest.TestCase):
         git(self.app, "commit", "-q", "--allow-empty", "-m", "root")
         git(self.app, "remote", "add", "origin", str(self.origin))
         git(self.app, "push", "-q", "-u", "origin", "main")
-        for name, value in (("REPO", self.app), ("STATE", tmp / "state"),
-                            ("GATES_DIR", tmp / "state" / "gates"),
-                            ("APP_BASE", "main")):
-            patcher = mock.patch.object(config, name, value)
+        for patcher in (mock.patch.object(config, "REPO", self.app),
+                        mock.patch.object(config, "STATE", tmp / "state"),
+                        mock.patch.object(config, "GATES_DIR", tmp / "state" / "gates"),
+                        mock.patch.object(config, "APP_BASE", "main"),
+                        mock.patch.object(changes, "remote", lambda: "origin")):
             patcher.start()
             self.addCleanup(patcher.stop)
-        patcher = mock.patch.object(changes, "remote", lambda: "origin")
-        patcher.start()
-        self.addCleanup(patcher.stop)
 
     def refuse(self, error: ValueError) -> None:
         changes._remember_open_failure(PHASE, str(error), getattr(error, "code", None))
@@ -109,17 +107,16 @@ class PublishIsBounded(unittest.TestCase):
         self.tips = {"phase/20-ship-the-export": "a" * 40, "main": "b" * 40}
         self.has_pr = False
         self.asked = []
-        for target, name, value in (
-                (config, "STATE", tmp / "state"),
-                (changes, "published_since_refusal", lambda f: True),
-                (changes, "open_failure",
-                 lambda f: {"detail": "PR creation failed", "code": None}),
-                (changes, "maybe_open_pr", self.ask),
-                (orchestrator, "authorize", lambda action, f: ALLOWED),
-                (phases, "branch_tip", lambda b: self.tips.get(b, "")),
-                (phasescope, "_has_pr", lambda f: self.has_pr),
-                (phasescope, "_note", lambda *a, **k: None)):
-            patcher = mock.patch.object(target, name, value)
+        for patcher in (
+                mock.patch.object(config, "STATE", tmp / "state"),
+                mock.patch.object(changes, "published_since_refusal", lambda f: True),
+                mock.patch.object(changes, "open_failure", lambda f: {
+                    "detail": "PR creation failed", "code": None}),
+                mock.patch.object(changes, "maybe_open_pr", self.ask),
+                mock.patch.object(orchestrator, "authorize", lambda action, f: ALLOWED),
+                mock.patch.object(phases, "branch_tip", lambda b: self.tips.get(b, "")),
+                mock.patch.object(phasescope, "_has_pr", lambda f: self.has_pr),
+                mock.patch.object(phasescope, "_note", lambda *a, **k: None)):
             patcher.start()
             self.addCleanup(patcher.stop)
 
