@@ -390,6 +390,8 @@ def hold_publication(spec: dict | None):
     state lock — until that card's first PR attempt has returned. Then
     the held pushes run as they would have:
 
+    - `at: "publish"` starts the drain and the hold as the phase
+      scope's publish step begins for `file`, instead of at its move;
     - `enabled: False` is the control: drained, never held;
     - `drop: True` models a push that failed (origin unreachable): the
       pushes asked for from the move until the pass ends return
@@ -416,6 +418,7 @@ def hold_publication(spec: dict | None):
                        drained=None, moved=False, pushes=[], timeout=None)
     PUBLICATION["_go"] = go
     real_move, real_push, real_pr = taskfiles.move_task, sync.push_now, changes.maybe_open_pr
+    real_publish = phasescope.publish
 
     def push_now():
         # a dropped push stays dropped for the rest of the pass: the
@@ -448,6 +451,19 @@ def hold_publication(spec: dict | None):
                 PUBLICATION["held"] = True
         return real_move(filename, from_stage, to_stage, *args, **kwargs)
 
+    def publish(phase):
+        # `at: "publish"`: the hold starts as the phase scope's publish
+        # step begins, not at the move into review/ — so every board
+        # commit the step itself makes before it asks (its own records on
+        # the card) is unpublished when the guard reads the base
+        if phase["file"] == target and not PUBLICATION["moved"]:
+            PUBLICATION["drained"] = real_push()
+            PUBLICATION["moved"] = True
+            if enabled:
+                go.clear()
+                PUBLICATION["held"] = True
+        return real_publish(phase)
+
     def maybe_open_pr(filename):
         try:
             return real_pr(filename)
@@ -458,8 +474,11 @@ def hold_publication(spec: dict | None):
                 release_publication()
 
     sync.push_now = push_now
-    taskfiles.move_task = move_task
     changes.maybe_open_pr = maybe_open_pr
+    if spec.get("at") == "publish":
+        phasescope.publish = publish
+    else:
+        taskfiles.move_task = move_task
 
 
 def publication() -> dict:

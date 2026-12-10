@@ -420,6 +420,30 @@ class _Journeys:
         self.assertEqual([o["outcome"] for o in self.publish_ops(j, phase)],
                          ["opened"])
 
+    def publish_step_under_its_own_hold(self):
+        """Task 212, the review's finding: the publish step must not put
+        the base ahead before its own guard reads it. Its records on the
+        card are board commits on the application's `main` where the
+        cards share it; written before the attempt, their push — on a
+        thread of its own — could still be on its way when the guard
+        counted, and the step would refuse itself again. Here the board's
+        publication is held from the moment the publish step begins until
+        its attempt returns (`at: "publish"`): the PR opens at that one
+        attempt, with nothing refused. Only where the cards share the
+        application's `main` (vendored, source-hosted)."""
+        j, phase = self.phase_only_board()
+        first = self.until_attempted(j, phase, {})
+        self.assertIn("1 commits ahead of", first["failure"]["detail"], first)
+        held = self.until_attempted(j, phase, {"at": "publish"}, passes=4)
+        self.assertTrue(held.get("held"), f"the hold never applied: {held}")
+        self.assertIsNone(held.get("failure"),
+                          f"the step refused itself over its own record: {held}")
+        self.assertEqual(len(self.phase_prs(j, phase)), 1)
+        self.assertEqual([o["outcome"] for o in self.publish_ops(j, phase)],
+                         ["opened"], "opened at one attempt, nothing refused")
+        j.until(lambda r: r["stages"].get(phase) == "done", passes=12)
+        self.assertEqual(len(self.phase_prs(j, phase)), 1)
+
     def test_an_unpublished_base_stays_refused_until_a_person_publishes_it(self):
         """Task 212. A person's own commit sits on the application base,
         never pushed. Sync will not publish it (it is not the board's),
@@ -641,12 +665,18 @@ class Vendored(_Journeys, unittest.TestCase):
     def test_a_publication_the_network_failed_is_not_forged_and_recovers(self):
         self.publication_the_network_failed()
 
+    def test_the_publish_step_does_not_refuse_itself_over_its_own_record(self):
+        self.publish_step_under_its_own_hold()
+
 
 class SourceHosted(_Journeys, unittest.TestCase):
     LAYOUT = "source"
 
     def test_a_publication_the_network_failed_is_not_forged_and_recovers(self):
         self.publication_the_network_failed()
+
+    def test_the_publish_step_does_not_refuse_itself_over_its_own_record(self):
+        self.publish_step_under_its_own_hold()
 
 
 class External(_Journeys, unittest.TestCase):
