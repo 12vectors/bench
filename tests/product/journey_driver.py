@@ -360,6 +360,103 @@ def jam(spec: dict | None) -> None:
     taskfiles.commit_paths = commit_paths
 
 
+PUBLICATION: dict = {}
+
+
+def hold_publication(spec: dict | None):
+    """Delay the board's own publication past a phase's first PR attempt
+    (task 212) — the ordering a live board hits by timing alone: the
+    phase card's move into review/ commits, the commit hook's push runs
+    on a thread of its own, and the phase's PR is asked for before that
+    push lands, so the PR guard reads the application base one board
+    commit ahead of its remote and refuses.
+
+    At `file`'s move into `review`, publication is first drained (every
+    earlier board commit pushed, so nothing older is held), then every
+    push asked for afterwards waits — on its own thread, before
+    `sync.push_now` takes sync's lock, and outside every commit and
+    state lock — until that card's first PR attempt has returned. Then
+    the held pushes run as they would have:
+
+    - `enabled: False` is the control: drained, never held;
+    - `drop: True` models a push that failed (origin unreachable): the
+      pushes asked for from the move until the pass ends return
+      `offline` without pushing, so nothing is published by them and
+      nothing claims it was; the next pass's pushes run as usual.
+
+    Every wait is bounded and recorded as a timeout if it runs out; the
+    hold is always let go when the pass ends (`release_publication`), so
+    the step's `settle()` sees every thread finish. What happened is in
+    `PUBLICATION`."""
+    if not spec:
+        return
+    target = spec["file"]
+    enabled, drop = spec.get("enabled", True), bool(spec.get("drop"))
+    go = threading.Event()
+    go.set()
+    PUBLICATION.update(file=target, enabled=enabled, drop=drop, held=False,
+                       released=False, attempted=False, failure=None,
+                       drained=None, moved=False, pushes=[], timeout=None)
+    PUBLICATION["_go"] = go
+    real_move, real_push, real_pr = taskfiles.move_task, sync.push_now, changes.maybe_open_pr
+
+    def push_now():
+        # a dropped push stays dropped for the rest of the pass: the
+        # network that failed it does not come back mid-step
+        held = PUBLICATION["held"] and (drop or not PUBLICATION["released"])
+        if held and drop:
+            PUBLICATION["pushes"].append({"outcome": "offline", "dropped": True})
+            return "offline"
+        if held and not go.wait(RACE_SECONDS):
+            PUBLICATION["timeout"] = "a held push was never released"
+        outcome = real_push()
+        PUBLICATION["pushes"].append({"outcome": outcome, "held": held})
+        return outcome
+
+    def move_task(filename, from_stage, to_stage, *args, **kwargs):
+        if filename == target and to_stage == "review" and not PUBLICATION["moved"]:
+            # no commit, sync or state lock is held here: drain what is
+            # already waiting, so only this move's publication is delayed
+            PUBLICATION["drained"] = real_push()
+            PUBLICATION["moved"] = True
+            if enabled:
+                go.clear()
+                PUBLICATION["held"] = True
+        return real_move(filename, from_stage, to_stage, *args, **kwargs)
+
+    def maybe_open_pr(filename):
+        try:
+            return real_pr(filename)
+        finally:
+            if filename == target and PUBLICATION["moved"] and not PUBLICATION["attempted"]:
+                PUBLICATION["attempted"] = True
+                PUBLICATION["failure"] = changes.open_failure(filename)
+                release_publication()
+
+    sync.push_now = push_now
+    taskfiles.move_task = move_task
+    changes.maybe_open_pr = maybe_open_pr
+
+
+def publication() -> dict:
+    """What the hold recorded, and how far the application base is ahead
+    of its remote-tracking branch now — the reading the PR guard makes."""
+    out = {k: v for k, v in PUBLICATION.items() if not k.startswith("_")}
+    remote = changes.remote()
+    ahead = config.git_run(config.REPO, "rev-list", "--count",
+                           f"{remote}/{config.APP_BASE}..{config.APP_BASE}")
+    count = ahead.stdout.strip()
+    out["baseAhead"] = int(count) if ahead.returncode == 0 and count.isdigit() else None
+    return out
+
+
+def release_publication() -> None:
+    go = PUBLICATION.get("_go")
+    if go is not None and not go.is_set():
+        PUBLICATION["released"] = True
+        go.set()
+
+
 def put_in_force(doc: dict) -> dict:
     current, _ = agreements.draft_document()
     agreements.save_draft(doc, agreements.revision(current))
@@ -433,7 +530,11 @@ def run() -> dict:
             # doubling on a board). Whether a retry waits is still decided
             # by the scheduler; only how long is the test's.
             scheduler.BACKOFF_SECONDS = recovery.BACKOFF_SECONDS = STEP["backoff"]
-        result = scheduler.run_pass()
+        hold_publication(STEP.get("hold_publication"))
+        try:
+            result = scheduler.run_pass()
+        finally:
+            release_publication()
         settle()
         if STEP.get("observe", True):
             # a live board's next beat sees the endings of the runs it
@@ -445,7 +546,8 @@ def run() -> dict:
         settle()
         return {"pass": result, "opened": opened, "stages": stages(),
                 "ops": public_ops(), **({"race": dict(RACE)} if RACE else {}),
-                **({"jam": dict(JAM)} if JAM else {})}
+                **({"jam": dict(JAM)} if JAM else {}),
+                **({"publication": publication()} if PUBLICATION else {})}
     if kind == "reason":
         found = reasoning.request(STEP["file"], STEP["need"], via=STEP.get("via", "orchestrator"))
         settle()

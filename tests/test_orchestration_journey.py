@@ -261,6 +261,93 @@ class _Journeys:
         self.assertEqual(j.state_status(), "",
                          "every move and report the board made is committed")
 
+    def phase_prs(self, j: Journey, phase: str) -> list[dict]:
+        """The pull requests the host holds for the phase's own branch."""
+        return [p for p in j.host._load()["prs"].values()
+                if p["head"] == f"phase/{phase[:-3]}"]
+
+    def deliver_with_publication(self, hold: dict) -> tuple[Journey, dict, str]:
+        """Task 212: the journey of the test above — the same jammed first
+        pass and first-pass assertions, the same 20 passes to deliver the
+        phase — with the board's own publication delayed past the phase's
+        first PR attempt (`journey_driver.hold_publication`), the ordering
+        CI run 48465076547 most likely hit by timing alone. Returns the
+        journey, the hold's record of that attempt and the phase."""
+        j, phase, one, two, solo = self.phase_board()
+        first = j.step("pass", jam={"file": one, "to": "in-progress"})
+        jam = first.get("jam")
+        self.assertIsNotNone(jam, first)
+        self.assertIsNone(jam["timeout"], f"a probe timeout is not a reproduction: {jam}")
+        self.assertTrue(jam["jammed"], f"the jam never applied: {jam}")
+        self.assertIs(jam["committed"], False,
+                      f"the jammed commit must fail, or nothing was reproduced: {jam}")
+        self.assertTrue(jam["lockHeld"], jam)
+        self.assert_first_pass(j, first, one, solo)
+
+        held: dict = {}
+        reading: dict = {}
+        for _ in range(20):
+            found = j.step("pass", hold_publication={"file": phase, **hold})
+            if (found.get("publication") or {}).get("attempted") and not held:
+                held = found["publication"]
+            reading = j.step("read")
+            if reading["stages"].get(phase) == "done":
+                break
+        else:
+            scratch = str(j.s.root)
+            self.fail(("the journey never reached its state: phase "
+                       f"{phase} is {reading['stages'].get(phase)!r}\n"
+                       f"the held PR attempt: {held}\n"
+                       f"delivery: {reading['delivery'].get(phase)}\n"
+                       f"phase ops: {[o for o in reading['ops'] if o['file'] == phase]}"
+                       ).replace(scratch, "<scratch>")[-6000:])
+        self.assertIsNone(held.get("timeout"), f"a probe timeout is not a reproduction: {held}")
+        for card in (one, two, solo):
+            self.assertEqual(reading["stages"][card], "done", card)
+        self.assertEqual(j.state_status(), "",
+                         "every move and report the board made is committed")
+        self.assertEqual(len(self.phase_prs(j, phase)), 1,
+                         "one pull request for the phase, never a second")
+        return j, held, phase
+
+    def test_a_phase_finished_before_its_move_was_published_still_delivers(self):
+        """Task 212. The phase's move into review/ commits, its push is
+        still on its way, and the phase's PR is asked for: in a layout
+        whose cards share the application's `main`, the guard reads the
+        base one board commit ahead of its remote and refuses — rightly.
+        Before the repair nothing asked again once the push landed: the
+        finish was recorded, the phase scope looked only at To Do and In
+        Progress, and the phase sat in review/ with no PR for good. Now
+        the phase scope opens it once the base is published. Externally
+        the board's commits are in the work state's own repository, so
+        the delayed push cannot hold the application's base back: the PR
+        opens at the first attempt."""
+        j, held, phase = self.deliver_with_publication({})
+        self.assertTrue(held.get("held") and held.get("attempted"), held)
+        failure = held.get("failure")
+        if self.LAYOUT == "external":
+            self.assertIsNone(failure, "the work state's commits never hold the "
+                              f"application's base back: {held}")
+        else:
+            self.assertIsNotNone(failure, f"the ordering was not reproduced: {held}")
+            self.assertIn("1 commits ahead of", failure["detail"], held)
+            ops = [o for o in j.step("read")["ops"]
+                   if o["file"] == phase and o["action"] == "publish"]
+            self.assertEqual([o["outcome"] for o in ops], ["opened"],
+                             f"the phase scope opened it, once: {ops}")
+
+    def test_the_same_journey_without_the_delay_opens_the_pr_at_once(self):
+        """Task 212's control: the same driver and the same drain, with
+        nothing held — the PR opens at the finish in every layout and
+        the phase scope has nothing to recover."""
+        j, held, phase = self.deliver_with_publication({"enabled": False})
+        self.assertTrue(held.get("attempted"), held)
+        self.assertFalse(held.get("held"), held)
+        self.assertIsNone(held.get("failure"), held)
+        ops = [o for o in j.step("read")["ops"]
+               if o["file"] == phase and o["action"] == "publish"]
+        self.assertEqual(ops, [], "nothing to recover")
+
     def test_a_move_whose_commit_failed_is_recorded_by_the_cards_next_edit(self):
         """Task 155, the full-suite failure of the test above. The
         standalone card's run ends while the member's move is committing,
