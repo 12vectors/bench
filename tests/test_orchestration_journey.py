@@ -348,6 +348,110 @@ class _Journeys:
                if o["file"] == phase and o["action"] == "publish"]
         self.assertEqual(ops, [], "nothing to recover")
 
+    def phase_only_board(self, layout: str | None = None) -> tuple[Journey, str]:
+        """`phase_board` without the standalone card: nothing but the
+        phase's own delivery ever merges into — and so pushes — the
+        application's base, so what reaches the remote is sync's doing
+        or a person's, and nothing else's."""
+        j = Journey(layout or self.LAYOUT)
+        self.addCleanup(j.close)
+        phase = j.card("20", "Ship the export", author="bob",
+                       extra="**Type:** Phase\n",
+                       body="The export, end to end.\n\n## Cards\n\n"
+                            "- 21 — Export model\n- 22 — Export button\n")
+        j.card("21", "Export model", author="bob")
+        j.card("22", "Export button", author="bob")
+        j.step("move", file=phase, **{"from": "backlog", "to": "to-do"})
+        j.step("enable", agreement={
+            "capacity": {"implementation": 2, "review": 2},
+            "phases": {"20": {"enabled": True, "strategy": "sequential",
+                              "authority": {w: True for w in ALL},
+                              "limits": {"implementation": 1, "review": 1,
+                                         "dailyStarts": 6}}}})
+        return j, phase
+
+    def until_attempted(self, j: Journey, phase: str, hold: dict,
+                        passes: int = 16) -> dict:
+        """Passes under `hold` until the phase's first PR attempt; that
+        attempt's record, with the base as the pass left it."""
+        for _ in range(passes):
+            found = j.step("pass", hold_publication={"file": phase, **hold})
+            held = found.get("publication") or {}
+            if held.get("attempted"):
+                self.assertIsNone(held.get("timeout"),
+                                  f"a probe timeout is not a reproduction: {held}")
+                return held
+        self.fail(f"the phase never asked for its PR: {j.step('read')['stages']}")
+
+    def publish_ops(self, j: Journey, phase: str) -> list[dict]:
+        return [o for o in j.step("read")["ops"]
+                if o["file"] == phase and o["action"] == "publish"]
+
+    def test_a_publication_the_network_failed_is_not_forged_and_recovers(self):
+        """Task 212. The phase's move commits and every push for the rest
+        of that pass fails (origin unreachable): the PR is refused, the
+        base stays ahead — nothing claims a publication that did not
+        happen, and nothing is retried over it. On a quiet board no later
+        commit pushes again; the sync beat is what publishes the board's
+        commits (`sync.pull_now`, one tick of it here), and the phase
+        scope then opens the PR, once."""
+        j, phase = self.phase_only_board()
+        held = self.until_attempted(j, phase, {"drop": True})
+        reading = j.step("read")
+        self.assertEqual(reading["stages"][phase], "review")
+        if self.LAYOUT == "external":
+            # the board's commits are the work state's: the application's
+            # base was never held back, so the PR opened at once
+            self.assertIsNone(held["failure"], held)
+            self.assertEqual(len(self.phase_prs(j, phase)), 1)
+        else:
+            self.assertEqual(self.phase_prs(j, phase), [])
+            self.assertTrue(any(p.get("dropped") for p in held["pushes"]), held)
+            self.assertIn("commits ahead of", held["failure"]["detail"], held)
+            self.assertGreaterEqual(held["baseAhead"], 1,
+                                    f"a failed push left the base unpublished: {held}")
+            for _ in range(2):
+                j.step("pass")
+            self.assertEqual(self.publish_ops(j, phase), [],
+                             "nothing asked again over an unpublished base")
+            self.assertEqual(self.phase_prs(j, phase), [])
+            beat = j.step("beat")
+            self.assertEqual(beat["publication"]["baseAhead"], 0, beat)
+        j.until(lambda r: r["stages"].get(phase) == "done", passes=12)
+        self.assertEqual(len(self.phase_prs(j, phase)), 1)
+        if self.LAYOUT != "external":
+            self.assertEqual([o["outcome"] for o in self.publish_ops(j, phase)],
+                             ["opened"])
+
+    def test_an_unpublished_base_stays_refused_until_a_person_publishes_it(self):
+        """Task 212. A person's own commit sits on the application base,
+        never pushed. Sync will not publish it (it is not the board's),
+        the PR guard refuses over it, and the phase scope never asks
+        again while it is there — no publication of someone's work, no
+        retry loop. Once the person pushes it, the phase scope opens the
+        PR and the phase delivers."""
+        j, phase = self.phase_only_board()
+        held = self.until_attempted(j, phase, {"stray": True, "enabled": False})
+        self.assertIn("commits ahead of", held["failure"]["detail"], held)
+        stray = held["stray"]
+        for _ in range(3):
+            j.step("pass")
+            reading = j.step("read")
+            self.assertEqual(reading["stages"][phase], "review")
+            self.assertFalse(j.contains("main", stray),
+                             "a person's unpushed commit was never published")
+        self.assertEqual(self.phase_prs(j, phase), [])
+        self.assertEqual(self.publish_ops(j, phase), [],
+                         "never asked again while the base is ahead")
+        self.assertEqual(reading["delivery"][phase]["code"], "no-pr")
+        # the person publishes their own work
+        j.s.git(j.app, "push", "-q", "origin", "main")
+        j.until(lambda r: r["stages"].get(phase) == "done", passes=12)
+        self.assertTrue(j.contains("main", stray))
+        self.assertEqual(len(self.phase_prs(j, phase)), 1)
+        self.assertEqual([o["outcome"] for o in self.publish_ops(j, phase)],
+                         ["opened"])
+
     def test_a_move_whose_commit_failed_is_recorded_by_the_cards_next_edit(self):
         """Task 155, the full-suite failure of the test above. The
         standalone card's run ends while the member's move is committing,
@@ -558,6 +662,31 @@ class FailureWindows(unittest.TestCase):
         card = j.card(number, title, author="bob")
         j.step("move", file=card, **{"from": "backlog", "to": "to-do"})
         return card
+
+    def test_a_crash_after_the_host_opened_the_phase_pr_adopts_it(self):
+        """Task 212, source-hosted. The phase's PR, refused while its move
+        was unpublished, is asked for again once the base is published —
+        and the board dies right after the host created it, before the
+        card's PR line or the attempt's receipt. The intent is reconciled
+        on the next pass, the attempt is asked again, the host answers
+        that the PR exists, and the card adopts it: one PR, never two."""
+        # the per-layout journeys' own board and readings, in one layout
+        j, phase = _Journeys.phase_only_board(self, "source")
+        held = _Journeys.until_attempted(self, j, phase, {})
+        self.assertIn("commits ahead of", held["failure"]["detail"], held)
+        self.assertEqual(j.step("pass", crash="pr-created"), {"crashed": True})
+        prs = _Journeys.phase_prs(self, j, phase)
+        self.assertEqual(len(prs), 1, "the host created it before the crash")
+        reading = j.step("read")
+        [intent] = [o for o in reading["ops"]
+                    if o["file"] == phase and o["action"] == "publish"]
+        self.assertEqual(intent["status"], "intent", "no receipt was written")
+        j.until(lambda r: r["stages"].get(phase) == "done", passes=12)
+        self.assertEqual(len(_Journeys.phase_prs(self, j, phase)), 1,
+                         "adopted, never doubled")
+        ops = [o for o in j.step("read")["ops"]
+               if o["file"] == phase and o["action"] == "publish"]
+        self.assertEqual(sorted(o["status"] for o in ops), ["abandoned", "ended"], ops)
 
     def ops(self, j: Journey, card: str, action: str) -> list[dict]:
         return [o for o in j.step("read")["ops"]

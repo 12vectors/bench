@@ -130,6 +130,18 @@ def crash(where: str | None) -> None:
             real(*args, **kwargs)
             os._exit(CRASHED)
         agents.start_agent = after
+    elif where == "pr-created":
+        # task 212: the host created a phase's PR and the process died
+        # before the card's PR line or the attempt's receipt was written
+        import githost
+        real_open = githost.open_change
+
+        def created(head, *args, **kwargs):
+            result = real_open(head, *args, **kwargs)
+            if head.startswith("phase/"):
+                os._exit(CRASHED)
+            return result
+        githost.open_change = created
     elif where == "merge-after":
         real_merge = completion.complete_task
 
@@ -382,7 +394,11 @@ def hold_publication(spec: dict | None):
     - `drop: True` models a push that failed (origin unreachable): the
       pushes asked for from the move until the pass ends return
       `offline` without pushing, so nothing is published by them and
-      nothing claims it was; the next pass's pushes run as usual.
+      nothing claims it was; the next pass's pushes run as usual;
+    - `stray: True` commits a person's own (non-`board:`) work on the
+      application base right after the drain and never pushes it: a
+      genuinely unpublished base, which sync refuses to publish and the
+      PR guard refuses to open over.
 
     Every wait is bounded and recorded as a timeout if it runs out; the
     hold is always let go when the pass ends (`release_publication`), so
@@ -392,6 +408,7 @@ def hold_publication(spec: dict | None):
         return
     target = spec["file"]
     enabled, drop = spec.get("enabled", True), bool(spec.get("drop"))
+    stray = bool(spec.get("stray"))
     go = threading.Event()
     go.set()
     PUBLICATION.update(file=target, enabled=enabled, drop=drop, held=False,
@@ -419,6 +436,13 @@ def hold_publication(spec: dict | None):
             # already waiting, so only this move's publication is delayed
             PUBLICATION["drained"] = real_push()
             PUBLICATION["moved"] = True
+            if stray:
+                # a person's own commit on the application base, never
+                # pushed: an unpublished base no board may publish
+                config.git_run(config.REPO, "commit", "-q", "--allow-empty",
+                               "-m", "work in progress, not yet pushed")
+                PUBLICATION["stray"] = config.git_run(
+                    config.REPO, "rev-parse", config.APP_BASE).stdout.strip()
             if enabled:
                 go.clear()
                 PUBLICATION["held"] = True
@@ -548,6 +572,12 @@ def run() -> dict:
                 "ops": public_ops(), **({"race": dict(RACE)} if RACE else {}),
                 **({"jam": dict(JAM)} if JAM else {}),
                 **({"publication": publication()} if PUBLICATION else {})}
+    if kind == "beat":
+        # one tick of a live board's sync beat (`sync.beat`, every
+        # BOARD_SYNC_INTERVAL): fetch, integrate, publish what is the
+        # board's own — the owner of a publication a failed push left
+        # behind. "off" where the board does not sync
+        return {"sync": sync.pull_now(), "publication": publication()}
     if kind == "reason":
         found = reasoning.request(STEP["file"], STEP["need"], via=STEP.get("via", "orchestrator"))
         settle()
