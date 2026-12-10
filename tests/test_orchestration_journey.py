@@ -336,10 +336,12 @@ class _Journeys:
             self.assertEqual([o["outcome"] for o in ops], ["opened"],
                              f"the phase scope opened it, once: {ops}")
 
-    def test_the_same_journey_without_the_delay_opens_the_pr_at_once(self):
+    def control_without_the_delay(self):
         """Task 212's control: the same driver and the same drain, with
-        nothing held — the PR opens at the finish in every layout and
-        the phase scope has nothing to recover."""
+        nothing held — the PR opens at the finish and the phase scope has
+        nothing to recover. Run in the layout CI failed in (`Vendored`);
+        the jammed journey above is the same control without the drain
+        in all three, and the suite runs serially within a time limit."""
         j, held, phase = self.deliver_with_publication({"enabled": False})
         self.assertTrue(held.get("attempted"), held)
         self.assertFalse(held.get("held"), held)
@@ -387,41 +389,36 @@ class _Journeys:
         return [o for o in j.step("read")["ops"]
                 if o["file"] == phase and o["action"] == "publish"]
 
-    def test_a_publication_the_network_failed_is_not_forged_and_recovers(self):
+    def publication_the_network_failed(self):
         """Task 212. The phase's move commits and every push for the rest
         of that pass fails (origin unreachable): the PR is refused, the
         base stays ahead — nothing claims a publication that did not
         happen, and nothing is retried over it. On a quiet board no later
         commit pushes again; the sync beat is what publishes the board's
         commits (`sync.pull_now`, one tick of it here), and the phase
-        scope then opens the PR, once."""
+        scope then opens the PR, once. Only where the cards share the
+        application's `main` (vendored, source-hosted): externally the
+        board's pushes are the work state's and never hold that base."""
         j, phase = self.phase_only_board()
         held = self.until_attempted(j, phase, {"drop": True})
         reading = j.step("read")
         self.assertEqual(reading["stages"][phase], "review")
-        if self.LAYOUT == "external":
-            # the board's commits are the work state's: the application's
-            # base was never held back, so the PR opened at once
-            self.assertIsNone(held["failure"], held)
-            self.assertEqual(len(self.phase_prs(j, phase)), 1)
-        else:
-            self.assertEqual(self.phase_prs(j, phase), [])
-            self.assertTrue(any(p.get("dropped") for p in held["pushes"]), held)
-            self.assertIn("commits ahead of", held["failure"]["detail"], held)
-            self.assertGreaterEqual(held["baseAhead"], 1,
-                                    f"a failed push left the base unpublished: {held}")
-            for _ in range(2):
-                j.step("pass")
-            self.assertEqual(self.publish_ops(j, phase), [],
-                             "nothing asked again over an unpublished base")
-            self.assertEqual(self.phase_prs(j, phase), [])
-            beat = j.step("beat")
-            self.assertEqual(beat["publication"]["baseAhead"], 0, beat)
+        self.assertEqual(self.phase_prs(j, phase), [])
+        self.assertTrue(any(p.get("dropped") for p in held["pushes"]), held)
+        self.assertIn("commits ahead of", held["failure"]["detail"], held)
+        self.assertGreaterEqual(held["baseAhead"], 1,
+                                f"a failed push left the base unpublished: {held}")
+        for _ in range(2):
+            j.step("pass")
+        self.assertEqual(self.publish_ops(j, phase), [],
+                         "nothing asked again over an unpublished base")
+        self.assertEqual(self.phase_prs(j, phase), [])
+        beat = j.step("beat")
+        self.assertEqual(beat["publication"]["baseAhead"], 0, beat)
         j.until(lambda r: r["stages"].get(phase) == "done", passes=12)
         self.assertEqual(len(self.phase_prs(j, phase)), 1)
-        if self.LAYOUT != "external":
-            self.assertEqual([o["outcome"] for o in self.publish_ops(j, phase)],
-                             ["opened"])
+        self.assertEqual([o["outcome"] for o in self.publish_ops(j, phase)],
+                         ["opened"])
 
     def test_an_unpublished_base_stays_refused_until_a_person_publishes_it(self):
         """Task 212. A person's own commit sits on the application base,
@@ -638,9 +635,18 @@ class _Journeys:
 class Vendored(_Journeys, unittest.TestCase):
     LAYOUT = "vendored"
 
+    def test_the_same_journey_without_the_delay_opens_the_pr_at_once(self):
+        self.control_without_the_delay()
+
+    def test_a_publication_the_network_failed_is_not_forged_and_recovers(self):
+        self.publication_the_network_failed()
+
 
 class SourceHosted(_Journeys, unittest.TestCase):
     LAYOUT = "source"
+
+    def test_a_publication_the_network_failed_is_not_forged_and_recovers(self):
+        self.publication_the_network_failed()
 
 
 class External(_Journeys, unittest.TestCase):
