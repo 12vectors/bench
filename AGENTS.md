@@ -9965,7 +9965,24 @@ operation ledger and its record on the card it is about:
    `integrated` — **in the phase branch, not delivered**: it stays in
    review/ and is not in the application base.
 4. **Finish** — once every member is integrated: the branch published,
-   the phase card into review/ and its PR opened.
+   the phase card into review/ and its PR opened. Where the cards share
+   the application's `main` (vendored, source-hosted), the move into
+   review/ is itself a board commit, published by sync on a thread of its
+   own; a PR asked for before that push lands reads the base ahead of its
+   remote and is refused, rightly, and the finish's receipt says so. The
+   phase scope then **publishes** (task 212): on a later pass, once the
+   base reads published from local refs (sync's push, its beat, or a
+   person's push — nothing is fetched to decide), it asks for the PR
+   again through the same opener, guard and all. It asks only after that
+   one refusal (`base-ahead`, recorded with the failure), never while the
+   base is still ahead — a person's unpushed commit or a push the network
+   failed is never published from here and never retried over — and once
+   per reading of the phase tip and the base tip, as a `publish`
+   operation with an intent and a receipt. A crash mid-attempt is
+   reconciled from the card's PR line, and asked again at most three
+   times: a PR the host already created is adopted, never doubled.
+   Externally the board's commits are the work state's, so this never
+   arises.
 5. **Deliver** — the phase card is delivered like any card, under the
    **integration** merge rule: its checks run and its review is read at
    the *integrated head*, never a member's, and an independent review
@@ -10858,7 +10875,10 @@ and the card grows a `PR ↗` chip. Cards without a branch pass through
 quietly. One guard is loud: if local `main` is ahead of the remote, the PR
 would drag those commits into its diff, so the board refuses and tells you
 to push main first (then move the card out and back, or wait for the next
-entry into review/).
+entry into review/). A phase card its phase scope finished is the one
+case asked again without you: when the only thing ahead was the board's
+own, still-unpublished commit, the phase scope opens its PR once the base
+reads published (task 212; see "Phase scopes: one scheduler per phase").
 
 The board that opens it is the one whose user moved the card (see "State
 syncs; reactions don't"), and the `**PR:**` line is the backstop behind
