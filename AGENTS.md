@@ -9976,11 +9976,17 @@ operation ledger and its record on the card it is about:
    again through the same opener, guard and all. It asks only after that
    one refusal (`base-ahead`, recorded with the failure), never while the
    base is still ahead — a person's unpushed commit or a push the network
-   failed is never published from here and never retried over — and once
-   per reading of the phase tip and the base tip, as a `publish`
-   operation with an intent and a receipt. A crash mid-attempt is
-   reconciled from the card's PR line, and asked again at most three
-   times: a PR the host already created is adopted, never doubled.
+   failed is never published from here and never retried over. Each
+   attempt is a `publish` operation: its intent is written to the
+   machine-local ledger before it asks, and its records on the card —
+   themselves board commits on that `main` — only after, so the step
+   never puts the base ahead of the guard it is about to read. A refusal
+   is not asked again while the base reads as it did, and at most three
+   attempts, refused or cut short by a crash, are made for one tip of
+   the phase branch (its own records move the base, so the base cannot
+   be the bound); after that the PR is a person's **↑ open PR**. A crash
+   mid-attempt is reconciled from the card's PR line: a PR the host
+   already created is adopted, never doubled.
    Externally the board's commits are the work state's, so this never
    arises.
 5. **Deliver** — the phase card is delivered like any card, under the
@@ -10876,9 +10882,10 @@ quietly. One guard is loud: if local `main` is ahead of the remote, the PR
 would drag those commits into its diff, so the board refuses and tells you
 to push main first (then move the card out and back, or wait for the next
 entry into review/). A phase card its phase scope finished is the one
-case asked again without you: when the only thing ahead was the board's
-own, still-unpublished commit, the phase scope opens its PR once the base
-reads published (task 212; see "Phase scopes: one scheduler per phase").
+case asked again without you: when its PR was refused because the base
+was ahead, the phase scope asks again once the base reads published —
+by sync, or by the person whose own commit it was — a bounded number of
+times (task 212; see "Phase scopes: one scheduler per phase").
 
 The board that opens it is the one whose user moved the card (see "State
 syncs; reactions don't"), and the `**PR:**` line is the backstop behind
