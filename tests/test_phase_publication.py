@@ -7,9 +7,12 @@ layout. This holds the two decisions beneath them in isolation:
 - `changes.published_since_refusal` answers True only for the PR guard's
   base-ahead refusal, and only once the base reads published, from local
   refs — a base still ahead, any other refusal, or none, answer False;
-- `phasescope.publish` asks at most once per reading of the phase tip
-  and the base tip: a refusal is not asked again until one of them
-  moves, and a crash's abandoned intent at most `PUBLISH_ATTEMPTS` times.
+- `phasescope.publish` writes nothing on the card before it asks (its
+  records there are board commits that would put the base ahead again),
+  does not ask again while the base reads as it did at a refusal, and
+  makes at most `PUBLISH_ATTEMPTS` attempts — refused or abandoned by a
+  crash — for one tip of the phase branch, however often its own
+  records move the base.
 
     python3 -m unittest tests.test_phase_publication -v
 """
@@ -107,6 +110,7 @@ class PublishIsBounded(unittest.TestCase):
         self.tips = {"phase/20-ship-the-export": "a" * 40, "main": "b" * 40}
         self.has_pr = False
         self.asked = []
+        self.events = []
         for patcher in (
                 mock.patch.object(config, "STATE", tmp / "state"),
                 mock.patch.object(changes, "published_since_refusal", lambda f: True),
@@ -116,25 +120,58 @@ class PublishIsBounded(unittest.TestCase):
                 mock.patch.object(orchestrator, "authorize", lambda action, f: ALLOWED),
                 mock.patch.object(phases, "branch_tip", lambda b: self.tips.get(b, "")),
                 mock.patch.object(phasescope, "_has_pr", lambda f: self.has_pr),
-                mock.patch.object(phasescope, "_note", lambda *a, **k: None)):
+                mock.patch.object(changes, "opening", lambda f: False),
+                mock.patch.object(phasescope, "_note", self.note)):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def ask(self, filename: str) -> None:
+    def ask(self, filename: str) -> bool:
         self.asked.append(filename)
+        self.events.append("ask")
+        return True
+
+    def note(self, op, phase, outcome, summary) -> None:
+        # a record on the card is a board commit: where the cards share
+        # the application's main, it moves the base
+        self.events.append(f"note:{phase}")
+        self.tips["main"] = f"{len(self.events):x}".ljust(40, "e")
 
     def phase(self) -> dict:
         return {"file": PHASE, "number": "20", "stage": "review"}
 
-    def test_a_refusal_is_asked_once_per_reading_of_the_tips(self):
-        first = phasescope.publish(self.phase())
-        self.assertEqual(first["outcome"], "refused")
-        for _ in range(3):
-            self.assertIsNone(phasescope.publish(self.phase()))
+    def test_nothing_is_written_on_the_card_before_the_attempt(self):
+        phasescope.publish(self.phase())
+        self.assertEqual(self.events, ["ask", "note:intent", "note:receipt"],
+                         "the guard reads a base this step has not moved")
+        [op] = operations.for_card(PHASE, "publish")
+        self.assertEqual(op["status"], "refused")
+        self.assertEqual(op["basis"], "a" * 20, "keyed on the phase tip only")
+
+    def test_a_refusal_is_not_asked_again_on_an_unchanged_base(self):
+        with mock.patch.object(phasescope, "_note", lambda *a, **k: None):
+            self.assertEqual(phasescope.publish(self.phase())["outcome"], "refused")
+            for _ in range(3):
+                self.assertIsNone(phasescope.publish(self.phase()))
         self.assertEqual(self.asked, [PHASE], "one attempt for one reading")
-        self.tips["main"] = "c" * 40      # the base moved: a new question
+
+    def test_its_own_records_moving_the_base_do_not_reset_the_bound(self):
+        # every attempt's records move main (self.note); the bound holds
+        for _ in range(10):
+            phasescope.publish(self.phase())
+        self.assertEqual(len(self.asked), phasescope.PUBLISH_ATTEMPTS)
+        self.tips["phase/20-ship-the-export"] = "d" * 40   # new phase work
         self.assertEqual(phasescope.publish(self.phase())["outcome"], "refused")
-        self.assertEqual(len(self.asked), 2)
+        self.assertEqual(len(self.asked), phasescope.PUBLISH_ATTEMPTS + 1)
+
+    def test_an_opening_in_flight_asks_nothing_and_records_no_refusal(self):
+        with mock.patch.object(changes, "opening", lambda f: True):
+            self.assertIsNone(phasescope.publish(self.phase()))
+        self.assertEqual(operations.for_card(PHASE, "publish"), [])
+        with mock.patch.object(changes, "maybe_open_pr", lambda f: False):
+            self.assertIsNone(phasescope.publish(self.phase()))
+        [op] = operations.for_card(PHASE, "publish")
+        self.assertEqual((op["status"], op["code"]), ("abandoned", "in-flight"))
+        self.assertEqual(self.events, [], "nothing said on the card")
 
     def test_an_opened_pr_is_never_asked_for_again(self):
         self.has_pr = True

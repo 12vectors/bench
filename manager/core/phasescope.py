@@ -612,7 +612,8 @@ def model_reading() -> dict:
 
 # ── the side effects, each with an intent and a receipt ───────────────
 
-def _begin(action: str, task: dict, basis: str, answer: dict) -> dict | None:
+def _begin(action: str, task: dict, basis: str, answer: dict,
+           card_note: bool = True) -> dict | None:
     prior = [o for o in operations.for_card(task["file"], action)
              if o.get("basis") == basis]
     attempt = len([o for o in prior if o["status"] in operations.NOTHING_RAN]) + 1
@@ -624,8 +625,13 @@ def _begin(action: str, task: dict, basis: str, answer: dict) -> dict | None:
                               note="; ".join(answer.get("provenance") or []))
     except operations.Exists:
         return None
-    _note(op, "intent", "intended", f"{action} under the {answer['scope']} scope")
+    if card_note:
+        _note(op, "intent", "intended", _intent_words(op, answer))
     return op
+
+
+def _intent_words(op: dict, answer: dict) -> str:
+    return f"{op['action']} under the {answer['scope']} scope"
 
 
 def _note(op: dict, phase: str, outcome: str, summary: str) -> None:
@@ -648,8 +654,9 @@ def _ended(op: dict, outcome: str, words: str) -> dict:
             "key": op["key"]}
 
 
-def _refused(op: dict, code: str, reason: str) -> dict:
-    done = operations.update(op["key"], "refused", code=code, reason=reason)
+def _refused(op: dict, code: str, reason: str, **fields) -> dict:
+    done = operations.update(op["key"], "refused", code=code, reason=reason,
+                             **fields)
     _note(done, "receipt", "refused", f"not done: {reason}")
     return {"card": op["file"], "action": op["action"], "outcome": "refused",
             "code": code, "key": op["key"], "reason": reason}
@@ -771,9 +778,11 @@ def _has_pr(filename: str) -> bool:
         return False
 
 
-# at most this many attempts to open a phase's PR for one reading of its
-# branch and its base; a crash's abandoned attempt is asked again, never
-# a refusal (task 212)
+# at most this many attempts — refused, or abandoned by a crash, counted
+# together — to open a phase's PR for one tip of its branch (task 212).
+# Keyed on the phase branch's tip because the step's own records on the
+# card are board commits that move the application base where the cards
+# share it: a bound keyed on the base would be reset by every attempt.
 PUBLISH_ATTEMPTS = 3
 
 
@@ -789,38 +798,56 @@ def publish(phase: dict) -> dict | None:
     the base-ahead one and the base reads published (locally, nothing
     fetched): a base genuinely ahead — a person's unpushed commit, a push
     the network failed — is never retried and never published from here.
-    One attempt per reading of the phase branch's tip and the base's tip;
-    a refusal is not asked again until one of them moves, and a crash's
-    abandoned intent at most `PUBLISH_ATTEMPTS` times. The attempt is
-    `changes.maybe_open_pr` itself: the guard read afresh with a fetch,
-    the card's PR line checked first, a PR the host already has adopted
-    rather than duplicated."""
+    A refusal is not asked again while the base reads as it did when it
+    was refused, and at most `PUBLISH_ATTEMPTS` attempts are made for one
+    tip of the phase branch; after that the PR is a person's ↑ open PR.
+
+    Nothing this step writes lands between that local reading and the
+    guard: the intent is recorded in the operation ledger (machine-local,
+    durably, before the side effect) and its records on the card — board
+    commits on the application base where the cards share it — are
+    written only after the attempt. The attempt is `changes.maybe_open_pr`
+    itself: the guard read afresh with a fetch, the card's PR line
+    checked first, a PR the host already has adopted rather than
+    duplicated."""
     filename = phase["file"]
-    if phase.get("pr") or not changes.published_since_refusal(filename):
+    if (phase.get("pr") or changes.opening(filename)
+            or not changes.published_since_refusal(filename)):
         return None
     answer = orchestrator.authorize("finish", filename)
     if not answer["allowed"]:
         return {"card": filename, "action": "publish",
                 "outcome": "not-authorized", "code": answer["code"],
                 "reason": answer["reason"]}
-    tip = phases.branch_tip(agents.phase_branch(filename)) or "no-branch"
-    base = phases.branch_tip(config.APP_BASE) or "no-base"
-    basis = f"{tip[:20]}:{base[:20]}"
+    basis = (phases.branch_tip(agents.phase_branch(filename)) or "no-branch")[:20]
+    base = (phases.branch_tip(config.APP_BASE) or "no-base")[:20]
     prior = [o for o in operations.for_card(filename, "publish")
              if o.get("basis") == basis]
-    if (any(o["status"] != "abandoned" for o in prior)
-            or len(prior) >= PUBLISH_ATTEMPTS):
+    if (any(o["status"] not in ("refused", "abandoned") for o in prior)
+            or len(prior) >= PUBLISH_ATTEMPTS
+            or any(o["status"] == "refused" and o.get("base") == base
+                   for o in prior)):
         return None
-    op = _begin("publish", phase, basis, answer)
+    op = _begin("publish", phase, basis, answer, card_note=False)
     if op is None:
         return None
-    changes.maybe_open_pr(filename)
+    asked = changes.maybe_open_pr(filename)
     if _has_pr(filename):
+        _note(op, "intent", "intended", _intent_words(op, answer))
         return _ended(op, "opened", "the base is published: the phase's PR "
                       "is open")
+    if not asked:
+        # another opening of this card was in flight: nothing was asked
+        # here, so there is no refusal to record
+        operations.update(op["key"], "abandoned", code="in-flight",
+                          reason="a PR opening for the card was already in "
+                                 "flight", observed="nothing asked")
+        return None
     failed = changes.open_failure(filename)
+    _note(op, "intent", "intended", _intent_words(op, answer))
     return _refused(op, "publish-refused",
-                    (failed or {}).get("detail") or "the PR was not opened")
+                    (failed or {}).get("detail") or "the PR was not opened",
+                    base=base)
 
 
 def integrate(member: dict, head: str) -> dict:

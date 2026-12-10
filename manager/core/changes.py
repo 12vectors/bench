@@ -296,16 +296,22 @@ def published_since_refusal(filename: str) -> bool:
     return base_ahead() == 0
 
 
-def maybe_open_pr(filename: str) -> None:
+def opening(filename: str) -> bool:
+    """Is a PR being opened for this card right now, on this board?"""
+    return filename in _OPENING
+
+
+def maybe_open_pr(filename: str) -> bool:
     """Card entered review/ on *this* board — open a PR for its branch if
     one can be opened.
 
     Quiet when there is simply no branch (hand-written tasks) or a PR is
     already on the card; loud in the ticker when a PR *should* be possible
-    but something stands in the way.
+    but something stands in the way. Returns False, having asked nothing,
+    when an opening for the card is already in flight; True once asked.
     """
     if filename in _OPENING:
-        return
+        return False
     _OPENING.add(filename)
     try:
         _open_pr(filename)
@@ -321,6 +327,7 @@ def maybe_open_pr(filename: str) -> None:
             "summary": str(exc)})
     finally:
         _OPENING.discard(filename)
+    return True
 
 
 def open_pr_now(filename: str) -> str:
